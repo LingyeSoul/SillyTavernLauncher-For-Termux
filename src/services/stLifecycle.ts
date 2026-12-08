@@ -6,6 +6,7 @@
  */
 import * as fs from "node:fs";
 import * as fsp from "node:fs/promises";
+import { spawn } from "node:child_process";
 import { delimiter, join } from "node:path";
 import { spawnLive, run, runWithEcho, type LiveProcess } from "./runtime.ts";
 import { stDir } from "./paths.ts";
@@ -56,6 +57,18 @@ export function isStInstalled(): boolean {
   return fs.existsSync(join(stDir(), "server.js")) && fs.existsSync(join(stDir(), "package.json"));
 }
 
+/** V8 heap cap for the SillyTavern server process. */
+const ST_HEAP_FLAG = "--max-old-space-size=4096";
+
+/**
+ * Launch argv for SillyTavern. The V8 flag must stay before server.js: Node only
+ * parses options ahead of the script path, so a trailing flag lands in process.argv
+ * and the heap limit silently keeps its default.
+ */
+export function buildStServerCommand(): string[] {
+  return ["node", ST_HEAP_FLAG, "server.js"];
+}
+
 // ---------- ST 进程管理 ----------
 
 export interface StRunState {
@@ -88,7 +101,7 @@ class StProcessManager {
     if (this.proc) return { ok: true, message: "SillyTavern 已在运行" };
     if (!isStInstalled()) return { ok: false, message: "SillyTavern 未安装" };
     const bus = getLogBus();
-    const proc = spawnLive(["node", "--max-old-space-size=4096", "server.js"], {
+    const proc = spawnLive(buildStServerCommand(), {
       cwd: stDir(),
       onLine: (line) => bus.push("st", line),
       onClose: (code) => {
@@ -238,8 +251,8 @@ export async function startForeground(): Promise<number> {
   }
   const store = getConfigStore();
   recordFirstStart(store);
-  const { spawn } = await import("node:child_process");
-  const child = spawn("node", ["--max-old-space-size=4096", "server.js"], {
+  const [nodeExe, ...nodeArgs] = buildStServerCommand();
+  const child = spawn(nodeExe, nodeArgs, {
     cwd: dir,
     stdio: "inherit",
     env: process.env,
