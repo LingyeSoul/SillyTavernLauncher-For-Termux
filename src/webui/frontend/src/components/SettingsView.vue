@@ -5,6 +5,7 @@ import { mdiAutoFix, mdiCheck, mdiContentSave, mdiLanConnect, mdiPlaylistEdit, m
 import { api, errorMessage, post } from "../composables/api";
 import { notify, refresh, store } from "../composables/launcher";
 import { runAction } from "../composables/actions";
+import { postTask } from "../composables/task";
 import { followOnUpdate } from "../composables/smartScroll";
 import type { MirrorsResponse } from "../types";
 import PageHeader from "./PageHeader.vue";
@@ -145,17 +146,20 @@ async function enableSmartMirror(): Promise<void> {
   if (ok !== undefined) await reloadMirrors().catch((error) => notify(errorMessage(error), "error"));
 }
 
-/** 后台任务（202）：提示 + 延迟刷新结果（进度实时进日志页） */
-async function startMirrorTask(path: string, doing: string, doneHint: string): Promise<void> {
-  const started = await runAction(() => post(path, {}), {
-    success: `${doing}（进度见日志页，完成后列表自动刷新）`,
-    kind: "info",
-  });
-  if (started === undefined) return;
-  setTimeout(() => {
-    void reloadMirrors().catch(() => {});
-    notify(doneHint, "info");
-  }, 8000);
+/** Background task (202): wait for the structured record, then refresh the mirror list. */
+async function startMirrorTask(path: string, doing: string): Promise<void> {
+  notify(`${doing}（进度见日志页，完成后列表自动刷新）`, "info");
+  try {
+    const record = await postTask(path, {}, 5 * 60 * 1000);
+    if (record === null) {
+      notify(`${doing}未完成，请稍后查看日志页`, "warning");
+      return;
+    }
+    notify(record.message, record.ok ? "success" : "error");
+    await reloadMirrors();
+  } catch (error) {
+    notify(errorMessage(error), "error");
+  }
 }
 </script>
 
@@ -256,7 +260,7 @@ async function startMirrorTask(path: string, doing: string, doneHint: string): P
               variant="outlined"
               :prepend-icon="mdiSpeedometer"
               :disabled="!mirrors || !mirrors.enabled || mirrorTaskRunning"
-              @click="startMirrorTask('/api/mirrors/auto-select', '测速选优已开始', '选优完成，列表已刷新')"
+              @click="startMirrorTask('/api/mirrors/auto-select', '测速选优已开始')"
             >
               立即选优
             </v-btn>
@@ -265,7 +269,7 @@ async function startMirrorTask(path: string, doing: string, doneHint: string): P
               variant="outlined"
               :prepend-icon="mdiSpeedometer"
               :disabled="!mirrors || mirrorTaskRunning"
-              @click="startMirrorTask('/api/mirrors/speedtest', '全量测速已开始', '测速完成，列表已刷新')"
+              @click="startMirrorTask('/api/mirrors/speedtest', '全量测速已开始')"
             >
               全量测速
             </v-btn>

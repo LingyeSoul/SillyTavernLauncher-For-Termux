@@ -13,14 +13,12 @@ import { getLogBus } from "./logBus.ts";
 import { logError } from "./errorLog.ts";
 import { checkoutBranchForce } from "./gitOps.ts";
 import { getConfigStore } from "./configStore.ts";
-import {
-  activeMirrorHost,
-  applyGitMirrorConfig,
-  ensureSmartMirrorAndApply,
-  failoverOnNetworkError,
-  mirrorDisplayName,
-  setMirrorChoice,
-} from "./mirrors.ts";
+import { recordFirstStart } from "./consent.ts";
+import type { Reporter } from "./reporter.ts";
+import { applyGitMirrorConfig, ensureSmartMirrorAndApply, failoverOnNetworkError } from "./mirrors/git.ts";
+import { mirrorDisplayName } from "./mirrors/registry.ts";
+import { setMirrorChoice } from "./mirrors/actions.ts";
+import { activeMirrorHost } from "./mirrors/state.ts";
 
 // ---------- 环境检测 ----------
 
@@ -143,16 +141,16 @@ function usingMirror(): boolean {
 
 export async function npmInstall(
   cwd: string,
-  onLine?: (line: string) => void,
+  report: Reporter,
 ): Promise<boolean> {
   const args = ["npm", "install", "--no-audit", "--no-fund"];
   if (usingMirror()) {
     args.push("--registry=https://registry.npmmirror.com");
-    onLine?.("使用国内NPM镜像源安装依赖...");
+    report("使用国内NPM镜像源安装依赖...");
   } else {
-    onLine?.("使用默认NPM源安装依赖...");
+    report("使用默认NPM源安装依赖...");
   }
-  return runWithEcho(args, { cwd, timeoutMs: 30 * 60_000, onLine });
+  return runWithEcho(args, { cwd, timeoutMs: 30 * 60_000, report });
 }
 
 // ---------- 安装 ----------
@@ -161,15 +159,11 @@ export interface InstallOptions {
   confirm18: boolean; // 合规确认：已满18岁或取得监护人同意
   reinstall?: boolean;
   mirror?: string; // 可选：安装时顺带切换镜像
-  onLine?: (line: string) => void;
+  report: Reporter;
 }
 
 export async function installSillytavern(options: InstallOptions): Promise<{ ok: boolean; message: string }> {
-  const say = (line: string) => {
-    process.stdout.write(line + "\n");
-    getLogBus().push("task", line);
-    options.onLine?.(line);
-  };
+  const say = options.report;
 
   if (!options.confirm18) {
     return { ok: false, message: "未确认合规声明，取消安装" };
@@ -190,11 +184,12 @@ export async function installSillytavern(options: InstallOptions): Promise<{ ok:
 
   if (options.mirror !== undefined) {
     const key = setMirrorChoice(options.mirror);
-    await applyGitMirrorConfig(key);
+    const applied = await applyGitMirrorConfig(key, say);
     say(`镜像已设置为: ${mirrorDisplayName(key)}`);
+    if (!applied) say("警告: 写入 git 全局镜像配置失败，本次安装可能未使用镜像");
   }
   // 智能镜像自愈：自动模式下未选定/结果过期（>12h）时测速选优并同步 gitconfig
-  await ensureSmartMirrorAndApply(say);
+  await ensureSmartMirrorAndApply(say, {});
   say(`正在克隆 SillyTavern 仓库 (使用 ${mirrorDisplayName(activeMirrorHost())})...`);
   const record = (action: string, status: string) => {
     const store = getConfigStore();
@@ -223,7 +218,7 @@ export async function installSillytavern(options: InstallOptions): Promise<{ ok:
   }
 
   say("克隆完成，安装 Node.js 依赖...");
-  const installOk = await npmInstall(target, options.onLine);
+  const installOk = await npmInstall(target, options.report);
   if (!installOk) {
     return { ok: false, message: "依赖安装失败" };
   }
@@ -242,14 +237,7 @@ export async function startForeground(): Promise<number> {
     return 1;
   }
   const store = getConfigStore();
-  if (!store.get<boolean>("has_started_st", false)) {
-    store.set("has_started_st", true);
-    store.save();
-    const history = store.get<unknown[]>("agreement_history", []);
-    history.push({ action: "first_start_confirmed", timestamp: new Date().toISOString() });
-    store.set("agreement_history", history);
-    store.save();
-  }
+  recordFirstStart(store);
   const { spawn } = await import("node:child_process");
   const child = spawn("node", ["--max-old-space-size=4096", "server.js"], {
     cwd: dir,
@@ -269,12 +257,8 @@ export async function startForeground(): Promise<number> {
 
 // ---------- 更新 ----------
 
-export async function updateSillytavern(onLine?: (line: string) => void): Promise<{ ok: boolean; message: string }> {
-  const say = (line: string) => {
-    process.stdout.write(line + "\n");
-    getLogBus().push("task", line);
-    onLine?.(line);
-  };
+export async function updateSillytavern(report: Reporter): Promise<{ ok: boolean; message: string }> {
+  const say = report;
   const dir = stDir();
   if (!fs.existsSync(dir)) {
     return { ok: false, message: "SillyTavern 未安装，请先运行 install" };
@@ -291,7 +275,7 @@ export async function updateSillytavern(onLine?: (line: string) => void): Promis
   }
 
   // 智能镜像自愈（自动模式 + 过期/未选定才动作；fetch 走 gitconfig 重写）
-  await ensureSmartMirrorAndApply(say);
+  await ensureSmartMirrorAndApply(say, {});
 
   try {
     // 清理未完成的合并/rebase
@@ -347,7 +331,7 @@ export async function updateSillytavern(onLine?: (line: string) => void): Promis
     }
 
     say("正在更新 Node.js 依赖...");
-    const installOk = await npmInstall(dir, onLine);
+    const installOk = await npmInstall(dir, report);
     if (!installOk) return { ok: false, message: "依赖更新失败" };
     say("SillyTavern 更新完成!");
     return { ok: true, message: "SillyTavern 更新完成" };
@@ -359,12 +343,8 @@ export async function updateSillytavern(onLine?: (line: string) => void): Promis
 
 // ---------- 一键修复 ----------
 
-export async function fixNodeModules(onLine?: (line: string) => void): Promise<{ ok: boolean; message: string }> {
-  const say = (line: string) => {
-    process.stdout.write(line + "\n");
-    getLogBus().push("task", line);
-    onLine?.(line);
-  };
+export async function fixNodeModules(report: Reporter): Promise<{ ok: boolean; message: string }> {
+  const say = report;
   const dir = stDir();
   if (!fs.existsSync(dir)) {
     return { ok: false, message: "SillyTavern 未安装，请先运行安装" };
@@ -382,10 +362,10 @@ export async function fixNodeModules(onLine?: (line: string) => void): Promise<{
     say("node_modules 目录不存在，无需清理");
   }
   say("正在清理 npm 缓存...");
-  const clean = await runWithEcho(["npm", "cache", "clean", "--force"], { cwd: dir, timeoutMs: 5 * 60_000, onLine: say });
+  const clean = await runWithEcho(["npm", "cache", "clean", "--force"], { cwd: dir, timeoutMs: 5 * 60_000, report });
   if (!clean) return { ok: false, message: "npm 缓存清理失败" };
   say("正在重新安装依赖...");
-  const installOk = await npmInstall(dir, onLine);
+  const installOk = await npmInstall(dir, report);
   if (!installOk) return { ok: false, message: "依赖安装失败" };
   say("一键修复完成!");
   return { ok: true, message: "一键修复完成" };

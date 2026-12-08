@@ -7,20 +7,28 @@ import { join } from "node:path";
 import { stDir } from "./paths.ts";
 import {
   checkGitStatus,
+  checkGitStatusReadOnly,
   checkoutStVersion,
   compareVersions,
   fetchRemoteTags,
   getCurrentBranch,
   getCurrentCommit,
   getStTags,
-  type VersionTagInfo,
+  type VersionTagRecord,
 } from "./gitOps.ts";
+import type { VersionItem } from "../contract/version.ts";
 import { npmInstall } from "./stLifecycle.ts";
-import { ensureSmartMirrorAndApply } from "./mirrors.ts";
+import type { Reporter } from "./reporter.ts";
+import { ensureSmartMirrorAndApply } from "./mirrors/git.ts";
+
+export type { VersionItem, VersionTagRecord };
+
+/** Backward-compatible name for the version list row. */
+export type VersionListItem = VersionItem & { isLatest: boolean };
 
 export interface VersionListResult {
   success: boolean;
-  versions: Record<string, VersionTagInfo>;
+  versions: Record<string, VersionTagRecord>;
   latest: string;
   error: string | null;
 }
@@ -39,9 +47,9 @@ export async function fetchStVersions(dir = stDir()): Promise<VersionListResult>
   }
 }
 
-export async function updateRemoteTags(dir = stDir()): Promise<{ success: boolean; message: string }> {
+export async function updateRemoteTags(report: Reporter, dir: string): Promise<{ success: boolean; message: string }> {
   // fetch 走 gitconfig 镜像重写：先做智能自愈（自动模式 + 过期才动作）
-  await ensureSmartMirrorAndApply();
+  await ensureSmartMirrorAndApply(report, {});
   const result = await fetchRemoteTags(dir);
   return { success: result.ok, message: result.message };
 }
@@ -64,7 +72,7 @@ export async function getVersionInfo(dir = stDir()) {
   const current = await getCurrentVersion(dir);
   const commitInfo = await getCurrentCommit(dir);
   const branch = commitInfo.ok ? await getCurrentBranch(dir) : "";
-  const gitStatus = commitInfo.ok ? await checkGitStatus(dir) : { clean: false, message: "未安装" };
+  const gitStatus = commitInfo.ok ? await checkGitStatusReadOnly(dir) : { clean: false, message: "未安装" };
   return {
     version: current.success ? current.version : null,
     versionError: current.success ? null : current.error,
@@ -75,17 +83,10 @@ export async function getVersionInfo(dir = stDir()) {
   };
 }
 
-export interface VersionListItem {
-  version: string;
-  commit: string;
-  date: string;
-  isLatest: boolean;
-}
-
 /** 结构化版本列表（WEBUI 用），按语义版本倒序。 */
-export async function listVersions(limit = 30, dir = stDir()): Promise<VersionListResult & { items: VersionListItem[] }> {
+export async function listVersions(limit = 30, dir = stDir()): Promise<VersionListResult & { items: VersionItem[] }> {
   const result = await fetchStVersions(dir);
-  const items: VersionListItem[] = Object.entries(result.versions)
+  const items: VersionItem[] = Object.entries(result.versions)
     .sort((a, b) => compareVersions(b[0], a[0]))
     .slice(0, limit)
     .map(([version, info]) => ({
@@ -97,10 +98,16 @@ export async function listVersions(limit = 30, dir = stDir()): Promise<VersionLi
   return { ...result, items };
 }
 
+export interface SwitchVersionOptions {
+  installDeps: boolean;
+  force: boolean;
+  report: Reporter;
+}
+
 /** 切换版本（commit 或版本号）；installDeps 时随后重装依赖。 */
 export async function switchVersion(
   target: { commit?: string; version?: string },
-  options: { installDeps?: boolean; force?: boolean; onLine?: (line: string) => void } = {},
+  options: SwitchVersionOptions,
 ): Promise<{ ok: boolean; message: string }> {
   const dir = stDir();
   if (!fs.existsSync(dir)) return { ok: false, message: "SillyTavern 未安装" };
@@ -112,7 +119,7 @@ export async function switchVersion(
     const info = versions.versions[target.version];
     if (!info) return { ok: false, message: `未找到版本 v${target.version}` };
     commitHash = info.commit;
-    options.onLine?.(`找到commit: ${commitHash.slice(0, 7)}`);
+    options.report(`找到commit: ${commitHash.slice(0, 7)}`);
   }
   if (!commitHash) return { ok: false, message: "请提供 commit 或 version" };
 
@@ -123,11 +130,11 @@ export async function switchVersion(
 
   const result = await checkoutStVersion(commitHash, dir);
   if (!result.ok) return result;
-  options.onLine?.(result.message);
+  options.report(result.message);
 
   if (options.installDeps) {
-    options.onLine?.("正在重新安装依赖...");
-    await npmInstall(dir, options.onLine);
+    options.report("正在重新安装依赖...");
+    await npmInstall(dir, options.report);
   }
   return { ok: true, message: `已切换到 ${commitHash.slice(0, 7)}${options.installDeps ? " 并重装依赖" : ""}` };
 }

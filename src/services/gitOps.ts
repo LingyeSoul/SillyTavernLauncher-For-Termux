@@ -4,6 +4,10 @@
  */
 import * as fs from "node:fs";
 import { run } from "./runtime.ts";
+import type { VersionTagRecord } from "../contract/version.ts";
+
+export type { VersionTagRecord };
+export type VersionTagInfo = VersionTagRecord;
 
 export interface GitOutcome {
   ok: boolean;
@@ -127,6 +131,25 @@ export async function checkGitStatus(stDirPath: string): Promise<{ clean: boolea
   }
 }
 
+/** 工作区是否干净（只读；package-lock.json 的差异不自动恢复）。 */
+export async function checkGitStatusReadOnly(stDirPath: string): Promise<{ clean: boolean; message: string }> {
+  try {
+    const status = await git(["status", "--porcelain"], stDirPath);
+    if (!status.ok) return { clean: false, message: `检查Git状态时出错: ${status.stderr.trim()}` };
+    if (!status.stdout.trim()) return { clean: true, message: "工作区干净" };
+
+    const nonLockChanges = status.stdout
+      .split("\n")
+      .filter((line) => line.trim() && !line.includes("package-lock.json"));
+    if (!nonLockChanges.length) {
+      return { clean: true, message: "工作区干净（package-lock.json 有差异，未自动恢复）" };
+    }
+    return { clean: false, message: `检测到${nonLockChanges.length}个文件有未提交的更改` };
+  } catch (error) {
+    return { clean: false, message: `检查Git状态时出错: ${String(error)}` };
+  }
+}
+
 export async function getCurrentCommit(stDirPath: string): Promise<{ ok: boolean; commit: string | null; message: string }> {
   try {
     const result = await git(["rev-parse", "HEAD"], stDirPath);
@@ -140,12 +163,6 @@ export async function getCurrentCommit(stDirPath: string): Promise<{ ok: boolean
 export async function getCurrentBranch(cwd: string): Promise<string> {
   const result = await git(["rev-parse", "--abbrev-ref", "HEAD"], cwd);
   return result.ok ? result.stdout.trim() : "";
-}
-
-export interface VersionTagInfo {
-  commit: string;
-  date: string;
-  tag_name: string;
 }
 
 const VERSION_TAG = /^[vV]?(\d+)\.(\d+)\.(\d+)(-[a-zA-Z0-9.]+)?(\+[a-zA-Z0-9.]+)?$/;

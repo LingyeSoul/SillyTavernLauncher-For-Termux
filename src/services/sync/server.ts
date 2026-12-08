@@ -11,7 +11,7 @@ import * as fs from "node:fs";
 import * as fsp from "node:fs/promises";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { createServer } from "node:http";
-import { relative, resolve, sep } from "node:path";
+import { resolve } from "node:path";
 import { once } from "node:events";
 import {
   ALL_INTERFACES,
@@ -20,74 +20,11 @@ import {
   buildShareUrl,
   safeRelativePath,
 } from "./common.ts";
+import { buildManifest, iterDataFiles } from "./manifest.ts";
 import { buildZip } from "./zip.ts";
-
-export interface ManifestItem {
-  path: string;
-  size: number;
-  mtime: number;
-  modified: string;
-  is_dir: boolean;
-  /** 本端清单始终提供；对端清单（如旧版 Windows 桌面端）可能缺失，客户端按 null 降级比较。 */
-  sha256: string | null;
-}
 
 export type TokenProvider = () => string;
 export type ServerInfoProvider = () => Record<string, unknown>;
-
-/**
- * 遍历数据目录内可同步的普通文件，不跟随任何符号链接。
- * 与 Windows 桌面端过滤规则逐条对齐：隐藏目录不递归，隐藏文件与 .tmp 临时文件不参与同步，
- * 保证两端 manifest/ZIP 内容一致（避免增量同步反复重下或误删对端独有的文件）。
- */
-export async function* iterDataFiles(baseDir: string): AsyncGenerator<{ absPath: string; relPath: string }> {
-  const base = fs.realpathSync(baseDir);
-  if (!fs.statSync(base).isDirectory()) return;
-
-  async function* walk(dir: string): AsyncGenerator<{ absPath: string; relPath: string }> {
-    const entries = await fsp.readdir(dir, { withFileTypes: true });
-    for (const entry of entries) {
-      const abs = resolve(dir, entry.name);
-      if (entry.isSymbolicLink()) continue;
-      if (entry.isDirectory()) {
-        if (entry.name.startsWith(".")) continue;
-        yield* walk(abs);
-      } else if (entry.isFile()) {
-        if (entry.name.startsWith(".") || entry.name.endsWith(".tmp")) continue;
-        const target = fs.realpathSync(abs);
-        if (target.startsWith(base + sep)) {
-          yield { absPath: target, relPath: relative(base, target).split(sep).join("/") };
-        }
-      }
-    }
-  }
-
-  yield* walk(base);
-}
-
-async function sha256File(path: string): Promise<string> {
-  const hash = crypto.createHash("sha256");
-  const stream = fs.createReadStream(path, { highWaterMark: 1 << 20 });
-  for await (const chunk of stream) hash.update(chunk as Buffer);
-  return hash.digest("hex");
-}
-
-/** 生成带 SHA-256 的稳定文件清单。 */
-export async function buildManifest(baseDir: string): Promise<ManifestItem[]> {
-  const manifest: ManifestItem[] = [];
-  for await (const { absPath, relPath } of iterDataFiles(baseDir)) {
-    const stat = await fsp.stat(absPath);
-    manifest.push({
-      path: relPath,
-      size: stat.size,
-      mtime: stat.mtimeMs / 1000,
-      modified: new Date(stat.mtimeMs).toISOString(),
-      is_dir: false,
-      sha256: await sha256File(absPath),
-    });
-  }
-  return manifest.sort((a, b) => (a.path < b.path ? -1 : 1));
-}
 
 function tokensEqual(provided: string, expected: string): boolean {
   const a = Buffer.from(provided, "utf-8");

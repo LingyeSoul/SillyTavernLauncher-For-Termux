@@ -16,6 +16,7 @@ import {
 } from "../src/services/sync/common.ts";
 import { parseZipCentralDirectory, validateZipEntries, type ZipEntry } from "../src/services/sync/zip.ts";
 import { getSyncManager, resetSyncManager } from "../src/services/sync/manager.ts";
+import { silentReporter } from "../src/services/reporter.ts";
 import { stDataDir } from "../src/services/paths.ts";
 import { authHeader, cleanupDataDirs, craftZip, get, makeDataDir, TOKEN, trySymlink, useTempBaseDir, withServer } from "./helpers.ts";
 
@@ -224,7 +225,11 @@ describe("同步客户端", () => {
         throw new Error("不应被调用");
       }
     }
-    const client = new GuardedClient("http://127.0.0.1:9999#token=test", dataDir);
+    const client = new GuardedClient({
+      serverUrl: "http://127.0.0.1:9999#token=test",
+      dataPath: dataDir,
+      report: silentReporter(),
+    });
     let healthCalled = false;
     (client as unknown as { health: () => Promise<unknown> }).health = async () => {
       healthCalled = true;
@@ -240,7 +245,11 @@ describe("同步客户端", () => {
     const { port, close } = await withServer((req, res) => void handler(req, res));
     const destination = makeDataDir();
     try {
-      const client = new SyncClient(`http://127.0.0.1:${port}#token=${TOKEN}`, destination);
+      const client = new SyncClient({
+        serverUrl: `http://127.0.0.1:${port}#token=${TOKEN}`,
+        dataPath: destination,
+        report: silentReporter(),
+      });
       const zipResult = await client.sync("zip", false);
       expect(fs.readFileSync(path.join(destination, "settings.json"), "utf-8")).toBe("one");
 
@@ -295,7 +304,11 @@ describe("同步客户端", () => {
     fs.mkdirSync(destination);
     fs.writeFileSync(path.join(destination, "keep.txt"), "keep");
     try {
-      const client = new SyncClient(`http://127.0.0.1:${port}#token=${TOKEN}`, destination);
+      const client = new SyncClient({
+        serverUrl: `http://127.0.0.1:${port}#token=${TOKEN}`,
+        dataPath: destination,
+        report: silentReporter(),
+      });
       await expect(client.syncFullZip(false)).rejects.toThrow(/ZIP/);
       expect(fs.readFileSync(path.join(destination, "keep.txt"), "utf-8")).toBe("keep");
       expect(fs.existsSync(path.join(parent, "outside.txt"))).toBe(false);
@@ -316,7 +329,11 @@ describe("增量同步数据保护", () => {
     fs.writeFileSync(path.join(destination, "settings.json"), "local-settings");
     fs.writeFileSync(path.join(destination, "chats", "a.jsonl"), "local-chat");
     try {
-      const client = new SyncClient(`http://127.0.0.1:${port}#token=${TOKEN}`, destination);
+      const client = new SyncClient({
+        serverUrl: `http://127.0.0.1:${port}#token=${TOKEN}`,
+        dataPath: destination,
+        report: silentReporter(),
+      });
       await expect(client.sync("incremental", true)).rejects.toThrow(/远端文件清单为空/);
 
       expect(fs.readFileSync(path.join(destination, "settings.json"), "utf-8")).toBe("local-settings");
@@ -350,6 +367,8 @@ describe("增量同步数据保护", () => {
         `http://127.0.0.1:${port}#token=${TOKEN}`,
         "incremental",
         false,
+        false,
+        silentReporter(),
       );
       expect(result.ok).toBe(false);
       expect(result.message).toContain("远端文件清单为空");
@@ -370,7 +389,11 @@ describe("增量同步数据保护", () => {
       }),
     );
     try {
-      const client = new SyncClient(`http://127.0.0.1:${port}#token=${TOKEN}`, makeDataDir());
+      const client = new SyncClient({
+        serverUrl: `http://127.0.0.1:${port}#token=${TOKEN}`,
+        dataPath: makeDataDir(),
+        report: silentReporter(),
+      });
       await expect(client.sync("incremental", false)).rejects.toThrow(/文件清单包含重复路径/);
     } finally {
       await close();
@@ -388,7 +411,11 @@ describe("增量同步数据保护", () => {
     );
     const destination = makeDataDir();
     try {
-      const client = new SyncClient(`http://127.0.0.1:${port}#token=${TOKEN}`, destination);
+      const client = new SyncClient({
+        serverUrl: `http://127.0.0.1:${port}#token=${TOKEN}`,
+        dataPath: destination,
+        report: silentReporter(),
+      });
       const result = await client.sync("incremental", false);
       expect(result.downloaded_files).toBe(1);
       expect(requested).toEqual(["a/b.txt"]);
@@ -409,7 +436,11 @@ describe("增量同步数据保护", () => {
       }),
     );
     try {
-      const client = new SyncClient(`http://127.0.0.1:${port}#token=${TOKEN}`, makeDataDir());
+      const client = new SyncClient({
+        serverUrl: `http://127.0.0.1:${port}#token=${TOKEN}`,
+        dataPath: makeDataDir(),
+        report: silentReporter(),
+      });
       await expect(client.sync("incremental", false)).rejects.toThrow(/文件与目录路径冲突/);
     } finally {
       await close();
@@ -441,7 +472,11 @@ describe("增量同步数据保护", () => {
       }),
     );
     try {
-      const client = new SyncClient(`http://127.0.0.1:${port}#token=${TOKEN}`, destination);
+      const client = new SyncClient({
+        serverUrl: `http://127.0.0.1:${port}#token=${TOKEN}`,
+        dataPath: destination,
+        report: silentReporter(),
+      });
       await expect(client.sync("incremental", false)).rejects.toThrow(/下载文件完整性校验失败/);
       expect(fs.readFileSync(path.join(destination, "settings.json"), "utf-8")).toBe("local");
     } finally {
@@ -460,7 +495,11 @@ describe("增量同步数据保护", () => {
     fs.writeFileSync(path.join(destination, "keep.txt"), "old");
     fs.writeFileSync(path.join(destination, "delete.txt"), "gone");
     try {
-      const client = new SyncClient(`http://127.0.0.1:${port}#token=${TOKEN}`, destination);
+      const client = new SyncClient({
+        serverUrl: `http://127.0.0.1:${port}#token=${TOKEN}`,
+        dataPath: destination,
+        report: silentReporter(),
+      });
       const result = await client.sync("incremental", true);
       expect(result.downloaded_files).toBe(1);
       expect(result.deleted_files).toBe(1);
@@ -524,15 +563,31 @@ describe("同步服务器生命周期", () => {
       }),
     );
 
-    const result = await manager.start(port, "127.0.0.1");
+    const result = await manager.start(port, "127.0.0.1", silentReporter());
     expect(result.ok).toBe(true);
     try {
       const status = await manager.status();
       expect(status.running).toBe(true);
       const destination = path.join(baseDir, "destination");
-      const client = new SyncClient(await manager.shareUrl("127.0.0.1"), destination);
+      const client = new SyncClient({
+        serverUrl: await manager.shareUrl("127.0.0.1"),
+        dataPath: destination,
+        report: silentReporter(),
+      });
       const info = await client.info();
       expect((info.server_info as { file_count: number }).file_count).toBe(1);
+
+      const syncResult = await manager.syncFrom(
+        await manager.shareUrl("127.0.0.1"),
+        "incremental",
+        false,
+        false,
+        silentReporter(),
+      );
+      expect(syncResult.ok).toBe(true);
+      expect(manager.savedServers().urls.some((url) => url.includes("#token="))).toBe(true);
+      const { getConfigStore } = await import("../src/services/configStore.ts");
+      expect(getConfigStore().publicSnapshot().sync.saved_servers.every((url) => !url.includes(TOKEN))).toBe(true);
     } finally {
       await manager.stop();
     }

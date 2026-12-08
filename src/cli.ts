@@ -4,37 +4,51 @@
  */
 import readline from "node:readline/promises";
 import process from "node:process";
+import { pathToFileURL } from "node:url";
 import { LAUNCHER_VERSION } from "./version.ts";
-import { getBaseDir } from "./services/paths.ts";
 import { getConfigStore } from "./services/configStore.ts";
-import { checkSystemEnv, isStInstalled, startForeground, installSillytavern, updateSillytavern, fixNodeModules } from "./services/stLifecycle.ts";
+import { checkSystemEnv, isStInstalled, startForeground } from "./services/stLifecycle.ts";
 import { checkAgreementState, LOCAL_EULA_VERSION } from "./services/agreement.ts";
+import { recordAcceptance } from "./services/consent.ts";
+import { cliReporter } from "./services/reporter.ts";
 import {
-  MIRROR_SOURCES,
-  activeMirrorHost,
-  applyGitMirrorConfig,
-  autoSelectMirror,
-  createMirrorPingProbe,
-  mirrorDisplayName,
-  readMirrorState,
-  setMirrorChoice,
-  speedTestMirrors,
-  validateMirrorInput,
-  writeMirrorState,
-} from "./services/mirrors.ts";
+  applyStConfigOperation,
+  createMirrorOperations,
+  installSt,
+  isMigrateMode,
+  migrateSt,
+  readStConfigOperation,
+  repairSt,
+  switchStVersion,
+  updateLauncher as updateLauncherOp,
+  updateSt,
+} from "./app/operations.ts";
 import { getSyncManager } from "./services/sync/manager.ts";
-import { redactShareUrl } from "./services/sync/common.ts";
-import { getVersionInfo, listVersions, switchVersion, updateRemoteTags } from "./services/versionManager.ts";
-import { StConfig } from "./services/stConfig.ts";
+import { ALL_INTERFACES, redactShareUrl } from "./services/sync/common.ts";
+import { getVersionInfo, listVersions, updateRemoteTags } from "./services/versionManager.ts";
+import { migrateLegacyWhitelist, type StConfigAction } from "./services/stConfig.ts";
+import { stDir } from "./services/paths.ts";
+import { getLocalIp } from "./services/network.ts";
 import { checkForUpdates } from "./services/updater.ts";
-import { scanForInstallations, migrateInstallation, type MigrateMode } from "./services/migrator.ts";
+import { scanForInstallations } from "./services/migrator.ts";
 import { startWebui } from "./webui/server.ts";
 import { openBrowser } from "./services/browser.ts";
 
-const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+let rl: ReturnType<typeof readline.createInterface> | null = null;
+
+function getReadline(): ReturnType<typeof readline.createInterface> {
+  rl ??= readline.createInterface({ input: process.stdin, output: process.stdout });
+  return rl;
+}
+
+function closeReadline(): void {
+  if (rl === null) return;
+  rl.close();
+  rl = null;
+}
 
 async function ask(prompt: string): Promise<string> {
-  return (await rl.question(prompt)).trim();
+  return (await getReadline().question(prompt)).trim();
 }
 
 async function confirm(prompt: string, defaultYes = false): Promise<boolean> {
@@ -50,6 +64,8 @@ async function eulaGate(): Promise<boolean> {
   const state = await checkAgreementState(
     store.get<boolean>("agreement_accepted", false),
     store.get<string>("agreement_version", ""),
+    cliReporter(),
+    { persistCache: true },
   );
   if (!state) return true;
 
@@ -65,12 +81,7 @@ async function eulaGate(): Promise<boolean> {
     return false;
   }
   const savedVersion = state.date || LOCAL_EULA_VERSION;
-  store.set("agreement_version", savedVersion);
-  store.set("agreement_accepted", true);
-  const history = store.get<unknown[]>("agreement_history", []);
-  history.push({ action: "agreement_accepted", timestamp: new Date().toISOString(), version: savedVersion, source: state.source });
-  store.set("agreement_history", history);
-  store.save();
+  recordAcceptance(store, { version: savedVersion, source: state.source });
   process.stdout.write("\n✓ 感谢您同意协议。现在可以使用启动器了。\n\n");
   return true;
 }
@@ -79,13 +90,14 @@ async function eulaGate(): Promise<boolean> {
 
 async function showMenu(): Promise<void> {
   const store = getConfigStore();
+  const ops = createMirrorOperations(cliReporter(), {});
   for (;;) {
-    const state = readMirrorState(store);
-    const modeText = !state.enabled
+    const summary = ops.summary();
+    const modeText = !summary.enabled
       ? "官方源"
-      : state.auto
-        ? `智能自动（${mirrorDisplayName(activeMirrorHost(store))}）`
-        : `手动指定（${mirrorDisplayName(state.host)}）`;
+      : summary.auto
+        ? `智能自动（${summary.display}）`
+        : `手动指定（${summary.display}）`;
     process.stdout.write("\n" + "=".repeat(50) + `\nSillyTavernLauncher 菜单 v${LAUNCHER_VERSION}\n` + "=".repeat(50) + "\n");
     process.stdout.write(`安装状态: ${isStInstalled() ? "已安装" : "未安装"} | 镜像: ${modeText}\n\n`);
     process.stdout.write("1. 安装 SillyTavern\n");
@@ -117,8 +129,8 @@ async function showMenu(): Promise<void> {
       } else if (choice === "2") {
         await runStart();
       } else if (choice === "3") {
-        process.stdout.write(JSON.stringify(store.snapshot(), null, 2) + "\n");
-        const cfg = new StConfig();
+        process.stdout.write(JSON.stringify(store.publicSnapshot(), null, 2) + "\n");
+        const cfg = readStConfigOperation(stDir());
         process.stdout.write(`ST 端口: ${cfg.state.port} | 监听: ${cfg.state.listen ? "所有地址" : "本机"}\n`);
       } else if (choice === "4") {
         store.set("startup", "st");
@@ -129,8 +141,8 @@ async function showMenu(): Promise<void> {
         store.save();
         process.stdout.write("已设置: 输入 st 将显示菜单\n");
       } else if (choice === "6") {
-        const result = await updateSillytavern();
-        process.stdout.write(`${result.ok ? "✓" : "✗"} ${result.message}\n`);
+        const outcome = await updateSt(cliReporter());
+        process.stdout.write(`${outcome.ok ? "✓" : "✗"} ${outcome.message}\n`);
       } else if (choice === "7") {
         await updateLauncher();
       } else if (choice === "8") {
@@ -144,8 +156,8 @@ async function showMenu(): Promise<void> {
       } else if (choice === "12") {
         await migrateMenu();
       } else if (choice === "13") {
-        const result = await fixNodeModules();
-        process.stdout.write(`${result.ok ? "✓" : "✗"} ${result.message}\n`);
+        const outcome = await repairSt(cliReporter());
+        process.stdout.write(`${outcome.ok ? "✓" : "✗"} ${outcome.message}\n`);
       } else if (choice === "14") {
         const { url, close } = await startWebui();
         process.stdout.write(`WEBUI 已启动: ${url}\n按 Ctrl+C 停止 WebUI 并返回...\n`);
@@ -168,59 +180,54 @@ async function confirmInstall(interactive: boolean): Promise<void> {
       return;
     }
   }
-  const result = await installSillytavern({ confirm18: true });
-  process.stdout.write(`${result.ok ? "✓" : "✗"} ${result.message}\n`);
+  const outcome = await installSt({ confirm18: true, reinstall: false }, cliReporter());
+  process.stdout.write(`${outcome.ok ? "✓" : "✗"} ${outcome.message}\n`);
 }
 
-async function runStart(): Promise<void> {
+async function runStart(): Promise<number> {
   if (!isStInstalled()) {
     if (await confirm("SillyTavern 未找到，是否立即安装？", true)) {
       await confirmInstall(true);
     }
     if (!isStInstalled()) {
       process.stdout.write("取消启动\n");
-      return;
+      return 1;
     }
   }
-  rl.close();
-  const code = await startForeground();
-  process.exit(code);
+  // Release stdin so the foreground child owns it; the menu recreates readline after it exits.
+  closeReadline();
+  return await startForeground();
 }
 
-async function updateLauncher(): Promise<void> {
+async function updateLauncher(): Promise<number> {
   const result = await checkForUpdates();
   if (result.has_error) {
     process.stdout.write(`检查更新失败: ${result.error_message}\n`);
-    return;
+    return 1;
   }
   if (!result.has_update) {
     process.stdout.write(`✅ 当前已是最新版本: v${result.current_version}\n`);
-    return;
+    return 0;
   }
   const devMark = result.is_dev_version ? " [开发版]" : "";
   process.stdout.write(`发现新版本: v${result.current_version} -> v${result.latest_version}${devMark}\n`);
-  if (!(await confirm("确认更新并重启启动器？"))) return;
+  if (!(await confirm("确认更新并重启启动器？"))) return 0;
 
-  const { runWithEcho } = await import("./services/runtime.ts");
-  const ok = await runWithEcho(["git", "pull"], { cwd: getBaseDir() });
-  if (!ok) {
-    process.stdout.write("更新代码失败\n");
-    return;
-  }
-  await runWithEcho(["npm", "install", "--no-audit", "--no-fund"], { cwd: getBaseDir() });
-  process.stdout.write("SillyTavernLauncher 更新完成! 请重新运行 st\n");
+  const outcome = await updateLauncherOp({ rebuildFrontend: true }, cliReporter());
+  const suffix = outcome.ok ? "，请重新运行 st" : "";
+  process.stdout.write(`${outcome.ok ? "✓" : "✗"} ${outcome.message}${suffix}\n`);
+  return outcome.ok ? 0 : 1;
 }
 
 /** 镜像菜单 — 智能镜像体系（官方源 / 智能自动 / 测速 / 手动选择）。 */
 async function mirrorMenu(): Promise<void> {
-  const store = getConfigStore();
-  const state = readMirrorState(store);
-  const active = activeMirrorHost(store);
-  const modeText = !state.enabled ? "官方源" : state.auto ? "智能自动（测速选优 + 故障切换）" : "手动指定";
-  const testedAt = state.speedtest.tested_at
-    ? `，上次测速 ${state.speedtest.tested_at.slice(0, 16).replace("T", " ")}`
+  const ops = createMirrorOperations(cliReporter(), {});
+  const summary = ops.summary();
+  const modeText = !summary.enabled ? "官方源" : summary.auto ? "智能自动（测速选优 + 故障切换）" : "手动指定";
+  const testedAt = summary.testedAt
+    ? `，上次测速 ${summary.testedAt.slice(0, 16).replace("T", " ")}`
     : "";
-  process.stdout.write(`\nGitHub 镜像设置（当前: ${mirrorDisplayName(active)} | 模式: ${modeText}${testedAt}）:\n`);
+  process.stdout.write(`\nGitHub 镜像设置（当前: ${summary.display} | 模式: ${modeText}${testedAt}）:\n`);
   process.stdout.write("1. 使用官方源（关闭加速）\n");
   process.stdout.write("2. 开启智能镜像（自动测速选优 + 网络故障自动切换）\n");
   process.stdout.write("3. 立即测速选优\n");
@@ -232,69 +239,43 @@ async function mirrorMenu(): Promise<void> {
   try {
     if (choice === "0") return;
     if (choice === "1") {
-      setMirrorChoice("github");
-      await applyGitMirrorConfig("github");
-      process.stdout.write("✓ 已切换为 GitHub 官方源\n");
+      const outcome = await ops.setMirror("github");
+      process.stdout.write(`${outcome.ok ? "✓" : "✗"} ${outcome.message}\n`);
     } else if (choice === "2") {
-      writeMirrorState({ enabled: true, auto: true }, store);
-      await applyGitMirrorConfig(activeMirrorHost(store));
-      process.stdout.write("✓ 智能镜像已开启：未选定镜像时自动测速选优，仅在镜像失效时自动切换\n");
+      const outcome = await ops.enableSmart();
+      process.stdout.write(`${outcome.ok ? "✓" : "✗"} ${outcome.message}\n`);
     } else if (choice === "3") {
-      if (!readMirrorState(store).enabled) {
+      if (!ops.summary().enabled) {
         process.stdout.write("当前为官方源，先选择 2 开启智能镜像\n");
         return;
       }
-      writeMirrorState({ enabled: true, auto: true }, store);
       process.stdout.write("正在测速选优...\n");
-      const outcome = await autoSelectMirror({ probe: createMirrorPingProbe() });
-      process.stdout.write(`${outcome.exhausted ? "✗" : "✓"} ${outcome.message}\n`);
-      if (outcome.host) await applyGitMirrorConfig(outcome.host);
+      const outcome = await ops.autoSelect();
+      process.stdout.write(`${outcome.ok ? "✓" : "✗"} ${outcome.message}\n`);
     } else if (choice === "4") {
-      process.stdout.write(`正在全量测速（${MIRROR_SOURCES.length} 个镜像站，ping 探测）...\n`);
-      const speedtest = await speedTestMirrors(
-        MIRROR_SOURCES.map((source) => source.host),
-        {
-          probe: createMirrorPingProbe(),
-          onResult: (host, latency) =>
-            process.stdout.write(`  ${host}: ${latency === null ? "不可达" : `${latency}ms`}\n`),
-        },
-      );
-      writeMirrorState({ speedtest }, store);
-      const ok = Object.keys(speedtest.results).length;
-      process.stdout.write(`✓ 测速完成：${ok} 个可用 / ${speedtest.failed.length} 个不可达\n`);
+      const outcome = await ops.speedtest();
+      process.stdout.write(`${outcome.ok ? "✓" : "✗"} ${outcome.message}\n`);
     } else if (choice === "5") {
       // 推荐列表：实测延迟优先，其次注册表报告值，取前 12
-      const state2 = readMirrorState(store);
-      const ranked = [...MIRROR_SOURCES]
-        .sort((a, b) => {
-          const la = state2.speedtest.results[a.host];
-          const lb = state2.speedtest.results[b.host];
-          return (la ?? a.reportedMs ?? 9_999) - (lb ?? b.reportedMs ?? 9_999);
-        })
+      const current = ops.summary();
+      const ranked = [...current.mirrors]
+        .sort((a, b) => (a.latencyMs ?? a.reportedMs ?? 9_999) - (b.latencyMs ?? b.reportedMs ?? 9_999))
         .slice(0, 12);
-      ranked.forEach((source, i) => {
-        const measured = state2.speedtest.results[source.host];
-        const latencyText = measured !== undefined ? `${measured}ms` : source.reportedMs !== undefined ? `~${source.reportedMs}ms` : "";
-        const mark = source.host === active ? " ← 当前" : "";
-        process.stdout.write(`${i + 1}. ${source.host} ${latencyText}${mark}\n`);
+      ranked.forEach((mirror, i) => {
+        const latencyText =
+          mirror.latencyMs !== null ? `${mirror.latencyMs}ms` : mirror.reportedMs !== null ? `~${mirror.reportedMs}ms` : "";
+        const mark = mirror.host === current.activeHost ? " ← 当前" : "";
+        process.stdout.write(`${i + 1}. ${mirror.host} ${latencyText}${mark}\n`);
       });
       const pick = await ask(`请选择 [1-${ranked.length}, 0取消]: `);
       const index = Number(pick) - 1;
       if (!(index >= 0 && index < ranked.length)) return;
-      const host = ranked[index].host;
-      setMirrorChoice(host, store);
-      await applyGitMirrorConfig(host);
-      process.stdout.write(`✓ GitHub 镜像已设置为: ${host}（手动模式）\n`);
+      const outcome = await ops.setMirror(ranked[index].host);
+      process.stdout.write(`${outcome.ok ? "✓" : "✗"} ${outcome.message}\n`);
     } else if (choice === "6") {
       const input = await ask("请输入镜像域名（如 gh.example.com）: ");
-      const validated = validateMirrorInput(input);
-      if (!validated.ok) {
-        process.stdout.write(`✗ ${validated.message}\n`);
-        return;
-      }
-      setMirrorChoice(validated.key, store);
-      await applyGitMirrorConfig(validated.key);
-      process.stdout.write(`✓ GitHub 镜像已设置为: ${validated.key}（手动模式）\n`);
+      const outcome = await ops.setMirror(input);
+      process.stdout.write(`${outcome.ok ? "✓" : "✗"} ${outcome.message}\n`);
     } else {
       process.stdout.write("无效选择\n");
     }
@@ -324,7 +305,7 @@ async function syncMenu(): Promise<void> {
           process.stdout.write("端口号必须在 1-65535 范围内\n");
           continue;
         }
-        const result = await manager.start(port);
+        const result = await manager.start(port, ALL_INTERFACES, cliReporter());
         process.stdout.write(`${result.ok ? "✓" : "✗"} ${result.message}\n`);
       } else if (choice === "2") {
         const result = await manager.stop();
@@ -336,7 +317,7 @@ async function syncMenu(): Promise<void> {
         const methodInput = await ask("同步方法 [1-自动 2-ZIP全量 3-增量]: ");
         const method = methodInput === "2" ? "zip" : methodInput === "3" ? "incremental" : "auto";
         const backup = await confirm("是否备份现有数据？", true);
-        const result = await manager.syncFrom(serverUrl, method, backup);
+        const result = await manager.syncFrom(serverUrl, method, backup, false, cliReporter());
         process.stdout.write(`${result.ok ? "✓" : "✗"} ${result.message}\n`);
       } else if (choice === "4") {
         if (await confirm("轮换后旧分享地址会立即失效，确认继续？")) {
@@ -355,7 +336,7 @@ async function syncMenu(): Promise<void> {
         if (!(index >= 0 && index < saved.urls.length)) continue;
         const target = saved.urls[index];
         if (action.startsWith("1")) {
-          const result = await manager.syncFrom(target);
+          const result = await manager.syncFrom(target, "auto", true, false, cliReporter());
           process.stdout.write(`${result.ok ? "✓" : "✗"} ${result.message}\n`);
         } else if (action.startsWith("2")) {
           const result = await manager.testConnection(target);
@@ -393,57 +374,58 @@ async function versionMenu(): Promise<void> {
       const version = await ask("请输入版本号 (例如 1.5.0，留空取消): ");
       if (!version) continue;
       if (!(await confirm("确认切换? 版本切换后需要重新安装依赖"))) continue;
-      const result = await switchVersion({ version }, { installDeps: true, force: true });
-      process.stdout.write(`${result.ok ? "✓" : "✗"} ${result.message}\n`);
+      const outcome = await switchStVersion({ version, installDeps: true, force: true }, cliReporter());
+      process.stdout.write(`${outcome.ok ? "✓" : "✗"} ${outcome.message}\n`);
     } else if (choice === "4") {
-      const result = await updateRemoteTags();
+      const result = await updateRemoteTags(cliReporter(), stDir());
       process.stdout.write(`${result.success ? "✓" : "✗"} ${result.message}\n`);
     }
   }
 }
 
 async function stConfigMenu(): Promise<void> {
-  const config = new StConfig();
+  let state = readStConfigOperation(stDir()).state;
+
+  const commit = async (action: StConfigAction): Promise<boolean> => {
+    const outcome = await applyStConfigOperation(stDir(), action, cliReporter());
+    if (!outcome.ok) {
+      process.stdout.write(`✗ ${outcome.message}\n`);
+      return false;
+    }
+    state = outcome.data;
+    process.stdout.write(`✓ ${outcome.message}\n`);
+    return true;
+  };
+
   for (;;) {
     process.stdout.write("\n" + "=".repeat(50) + "\nSillyTavern 配置管理\n" + "=".repeat(50) + "\n");
-    process.stdout.write(`端口: ${config.state.port} | 局域网监听: ${config.state.listen ? "启用" : "禁用"}\n`);
-    process.stdout.write(`IP 白名单: ${config.state.whitelistMode ? "启用" : "禁用"} (${config.state.whitelistIps.join(", ")})\n`);
+    process.stdout.write(`端口: ${state.port} | 局域网监听: ${state.listen ? "启用" : "禁用"}\n`);
+    process.stdout.write(`IP 白名单: ${state.whitelistMode ? "启用" : "禁用"} (${state.whitelistIps.join(", ")})\n`);
     process.stdout.write("\n1. 修改端口\n2. 切换局域网监听\n3. 自动添加当前网段到白名单\n4. 编辑 IP 白名单\n5. 统一白名单同步开关\n0. 返回主菜单\n");
     const choice = await ask("请选择 [0-5]: ");
     if (choice === "0") return;
     if (choice === "1") {
-      const port = Number(await ask(`新端口 (当前: ${config.state.port}): `));
-      if (port >= 1 && port <= 65535) {
-        config.state.port = port;
-        config.save();
-        process.stdout.write(`✓ 端口已设置为 ${port}（重启 ST 后生效）\n`);
-      } else {
-        process.stdout.write("✗ 端口号必须在 1-65535 范围内\n");
-      }
+      const port = Number(await ask(`新端口 (当前: ${state.port}): `));
+      await commit({ action: "port", port });
     } else if (choice === "2") {
-      config.state.listen = !config.state.listen;
-      config.save();
-      process.stdout.write(`✓ 局域网监听已${config.state.listen ? "启用" : "禁用"}（重启 ST 后生效）\n`);
-      if (config.state.listen && (await confirm("自动检测网段并添加到 IP 白名单？", true))) {
-        await config.createWhitelist();
+      if (await commit({ action: "listen", enabled: !state.listen })) {
+        if (state.listen && (await confirm("自动检测网段并添加到 IP 白名单？", true))) {
+          await commit({ action: "auto_subnet", localIp: await getLocalIp() });
+        }
       }
     } else if (choice === "3") {
-      await config.createWhitelist();
-      process.stdout.write(`当前白名单: ${config.state.whitelistIps.join(", ")}\n`);
+      if (await commit({ action: "auto_subnet", localIp: await getLocalIp() })) {
+        process.stdout.write(`当前白名单: ${state.whitelistIps.join(", ")}\n`);
+      }
     } else if (choice === "4") {
       process.stdout.write("输入新白名单（格式: 逗号分隔，支持 192.168.1.*, ::1, 10.0.0.1）\n");
       const raw = await ask("> ");
       const ips = raw.split(/[，,\s]+/).map((s) => s.trim()).filter(Boolean);
       if (ips.length) {
-        config.state.whitelistIps = ips;
-        config.save();
-        process.stdout.write(`✓ IP 白名单已更新，共 ${ips.length} 条\n`);
+        await commit({ action: "whitelist", ips });
       }
     } else if (choice === "5") {
-      config.state.unifiedWhitelist = !config.state.unifiedWhitelist;
-      if (config.state.unifiedWhitelist) config.syncWhitelists("ip");
-      config.save();
-      process.stdout.write(`✓ 统一白名单同步已${config.state.unifiedWhitelist ? "启用" : "禁用"}\n`);
+      await commit({ action: "unified", enabled: !state.unifiedWhitelist });
     }
   }
 }
@@ -467,9 +449,9 @@ async function migrateMenu(): Promise<void> {
   const source = installations[index];
   process.stdout.write("迁移模式: 1-移动整个安装(推荐) 2-只复制数据 3-只复制配置 4-复制全部\n");
   const modeInput = await ask("请选择 [1-4]: ");
-  const modeMap: Record<string, MigrateMode> = { "1": "move", "2": "copy_data", "3": "copy_config", "4": "copy_all" };
+  const modeMap: Record<string, string> = { "1": "move", "2": "copy_data", "3": "copy_config", "4": "copy_all" };
   const mode = modeMap[modeInput];
-  if (!mode) {
+  if (!isMigrateMode(mode)) {
     process.stdout.write("无效选择\n");
     return;
   }
@@ -478,8 +460,8 @@ async function migrateMenu(): Promise<void> {
     process.stdout.write("取消迁移\n");
     return;
   }
-  const result = await migrateInstallation({ sourcePath: source.path, mode, backup: true });
-  process.stdout.write(`${result.ok ? "✓" : "✗"} ${result.message}\n`);
+  const outcome = await migrateSt({ sourcePath: source.path, mode, backup: true }, cliReporter());
+  process.stdout.write(`${outcome.ok ? "✓" : "✗"} ${outcome.message}\n`);
 }
 
 // ---------- 命令分发 ----------
@@ -523,8 +505,8 @@ async function runWebuiForeground(port?: number, open = true): Promise<number> {
   return 0;
 }
 
-async function main(): Promise<number> {
-  const args = process.argv.slice(2);
+export async function dispatch(argv: string[]): Promise<number> {
+  const args = argv;
   const store = getConfigStore();
 
   const findFlag = (name: string): string | undefined => {
@@ -541,12 +523,19 @@ async function main(): Promise<number> {
     return 1;
   }
 
+  const migration = migrateLegacyWhitelist(stDir());
+  if (migration.error) process.stdout.write(`警告: 迁移旧白名单失败: ${migration.error}\n`);
+  if (migration.migrated > 0) {
+    process.stdout.write(`已从 whitelist.txt 迁移 ${migration.migrated} 个 IP 到 config.yaml\n`);
+  }
+
   const command = args[0] && !args[0].startsWith("--") ? args[0] : "";
 
   // 无命令：按 startup 行为执行（st=直启酒馆，webui=直启 WebUI，默认菜单）
   if (!command) {
     const startup = store.get<string>("startup", "menu");
     if (startup === "st") {
+      closeReadline();
       return await startForeground();
     }
     if (startup === "webui") {
@@ -565,6 +554,7 @@ async function main(): Promise<number> {
       return 0;
     case "start":
     case "launch":
+      closeReadline();
       return await startForeground();
     case "menu":
       await showMenu();
@@ -575,7 +565,7 @@ async function main(): Promise<number> {
         !hasFlag("--no-open"),
       );
     case "config":
-      process.stdout.write(JSON.stringify(store.snapshot(), null, 2) + "\n");
+      process.stdout.write(JSON.stringify(store.publicSnapshot(), null, 2) + "\n");
       return 0;
     case "startup": {
       const sub = args[args.indexOf(command) + 1];
@@ -603,13 +593,12 @@ async function main(): Promise<number> {
     case "update": {
       const sub = args[args.indexOf(command) + 1];
       if (sub === "st" || !sub) {
-        const result = await updateSillytavern();
-        process.stdout.write(`${result.ok ? "✓" : "✗"} ${result.message}\n`);
-        return result.ok ? 0 : 1;
+        const outcome = await updateSt(cliReporter());
+        process.stdout.write(`${outcome.ok ? "✓" : "✗"} ${outcome.message}\n`);
+        return outcome.ok ? 0 : 1;
       }
       if (sub === "stl" || sub === "dev") {
-        await updateLauncher();
-        return 0;
+        return await updateLauncher();
       }
       process.stdout.write("支持: st | stl | dev\n");
       return 1;
@@ -620,31 +609,24 @@ async function main(): Promise<number> {
         process.stdout.write("用法: st set-mirror <github|auto|镜像域名>\n");
         return 1;
       }
+      const ops = createMirrorOperations(cliReporter(), {});
       if (mirror.toLowerCase() === "auto") {
         // 智能模式：自动测速选优 + 网络故障自动切换
-        writeMirrorState({ enabled: true, auto: true }, store);
         process.stdout.write("正在测速选优...\n");
-        const outcome = await autoSelectMirror({ probe: createMirrorPingProbe() });
-        process.stdout.write(`${outcome.exhausted ? "✗" : "✓"} ${outcome.message}\n`);
-        if (outcome.host) await applyGitMirrorConfig(outcome.host);
-        return outcome.exhausted ? 1 : 0;
+        const outcome = await ops.autoSelect();
+        process.stdout.write(`${outcome.ok ? "✓" : "✗"} ${outcome.message}\n`);
+        return outcome.ok ? 0 : 1;
       }
-      const validated = validateMirrorInput(mirror);
-      if (!validated.ok) {
-        process.stdout.write(`✗ ${validated.message}\n`);
-        return 1;
-      }
-      const key = setMirrorChoice(validated.key, store);
-      await applyGitMirrorConfig(key);
-      process.stdout.write(`✓ GitHub 镜像已设置为: ${key}${key === "github" ? "（官方源）" : "（手动模式）"}\n`);
-      return 0;
+      const outcome = await ops.setMirror(mirror);
+      process.stdout.write(`${outcome.ok ? "✓" : "✗"} ${outcome.message}\n`);
+      return outcome.ok ? 0 : 1;
     }
     case "sync": {
       const sub = args[args.indexOf(command) + 1] ?? "menu";
       const manager = getSyncManager();
       if (sub === "start") {
         const port = findFlag("--port") ? Number(findFlag("--port")) : undefined;
-        await manager.startBlocking(port);
+        await manager.startBlocking(port, ALL_INTERFACES, cliReporter());
         return 0;
       }
       if (sub === "stop") {
@@ -670,7 +652,7 @@ async function main(): Promise<number> {
           return 1;
         }
         const method = (findFlag("--method") ?? "auto") as "auto" | "zip" | "incremental";
-        const result = await manager.syncFrom(serverUrl, method, !hasFlag("--no-backup"));
+        const result = await manager.syncFrom(serverUrl, method, !hasFlag("--no-backup"), false, cliReporter());
         process.stdout.write(`${result.ok ? "✓" : "✗"} ${result.message}\n`);
         return result.ok ? 0 : 1;
       }
@@ -701,47 +683,55 @@ async function main(): Promise<number> {
           process.stdout.write("用法: st version switch --commit <hash> | --version-str <ver>\n");
           return 1;
         }
-        const result = await switchVersion({ commit, version }, { installDeps: true, force: true });
-        process.stdout.write(`${result.ok ? "✓" : "✗"} ${result.message}\n`);
-        return result.ok ? 0 : 1;
+        const outcome = await switchStVersion({ commit, version, installDeps: true, force: true }, cliReporter());
+        process.stdout.write(`${outcome.ok ? "✓" : "✗"} ${outcome.message}\n`);
+        return outcome.ok ? 0 : 1;
       }
       return 0;
     }
     case "st-config": {
       const sub = args[args.indexOf(command) + 1] ?? "info";
-      const config = new StConfig();
       if (sub === "port") {
         const port = Number(findFlag("--st-port"));
         if (!(port >= 1 && port <= 65535)) {
           process.stdout.write("用法: st st-config port --st-port 8000\n");
           return 1;
         }
-        config.state.port = port;
-        config.save();
-        process.stdout.write(`✓ 端口已设置为 ${port}\n`);
-        return 0;
+        const outcome = await applyStConfigOperation(stDir(), { action: "port", port }, cliReporter());
+        process.stdout.write(`${outcome.ok ? "✓" : "✗"} ${outcome.message}\n`);
+        return outcome.ok ? 0 : 1;
       }
       if (sub === "listen") {
-        config.state.listen = hasFlag("--enable-listen");
-        config.save();
-        process.stdout.write(`✓ 局域网监听已${config.state.listen ? "启用" : "禁用"}\n`);
-        return 0;
+        const enable = hasFlag("--enable-listen");
+        const disable = hasFlag("--disable-listen");
+        if (enable === disable) {
+          process.stdout.write("用法: st st-config listen --enable-listen | --disable-listen\n");
+          return 1;
+        }
+        const outcome = await applyStConfigOperation(stDir(), { action: "listen", enabled: enable }, cliReporter());
+        process.stdout.write(`${outcome.ok ? "✓" : "✗"} ${outcome.message}\n`);
+        return outcome.ok ? 0 : 1;
       }
-      process.stdout.write(`端口: ${config.state.port} | 局域网监听: ${config.state.listen ? "启用" : "禁用"}\n`);
+      const state = readStConfigOperation(stDir()).state;
+      process.stdout.write(`端口: ${state.port} | 局域网监听: ${state.listen ? "启用" : "禁用"}\n`);
       return 0;
     }
     case "migrate": {
       const sub = args[args.indexOf(command) + 1] ?? "scan";
       if (sub === "from") {
+        const rawMode = findFlag("--mode") ?? "move";
+        if (!isMigrateMode(rawMode)) {
+          process.stdout.write(`无效的迁移模式: ${rawMode}\n用法: st migrate from --source-path ~/SillyTavern [--mode move|copy_data|copy_config|copy_all]\n`);
+          return 1;
+        }
         const sourcePath = findFlag("--source-path");
-        const mode = (findFlag("--mode") ?? "move") as MigrateMode;
         if (!sourcePath) {
           process.stdout.write("用法: st migrate from --source-path ~/SillyTavern [--mode move|copy_data|copy_config|copy_all]\n");
           return 1;
         }
-        const result = await migrateInstallation({ sourcePath, mode, backup: true });
-        process.stdout.write(`${result.ok ? "✓" : "✗"} ${result.message}\n`);
-        return result.ok ? 0 : 1;
+        const outcome = await migrateSt({ sourcePath, mode: rawMode, backup: true }, cliReporter());
+        process.stdout.write(`${outcome.ok ? "✓" : "✗"} ${outcome.message}\n`);
+        return outcome.ok ? 0 : 1;
       }
       await migrateMenu();
       return 0;
@@ -752,13 +742,17 @@ async function main(): Promise<number> {
   }
 }
 
-main()
-  .then((code) => {
-    rl.close();
-    process.exit(code);
-  })
-  .catch((error) => {
-    process.stderr.write(`错误: ${String(error)}\n`);
-    rl.close();
-    process.exit(1);
-  });
+const entry = process.argv[1];
+const isEntryPoint = entry !== undefined && pathToFileURL(entry).href === import.meta.url;
+if (isEntryPoint) {
+  dispatch(process.argv.slice(2))
+    .then((code) => {
+      closeReadline();
+      process.exit(code);
+    })
+    .catch((error) => {
+      process.stderr.write(`错误: ${String(error)}\n`);
+      closeReadline();
+      process.exit(1);
+    });
+}

@@ -10,6 +10,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { createSyncHandler } from "../src/services/sync/server.ts";
 import { SyncClient } from "../src/services/sync/client.ts";
 import { parseZipCentralDirectory } from "../src/services/sync/zip.ts";
+import { silentReporter } from "../src/services/reporter.ts";
 import { authHeader, cleanupDataDirs, get, makeDataDir, TOKEN, withServer } from "./helpers.ts";
 
 afterAll(() => {
@@ -31,7 +32,11 @@ describe("ZIP 全量同步：子目录 + CJK 文件名 + 二进制内容", () =>
     const { port, close } = await withServer((req, res) => void handler(req, res));
     const destination = makeDataDir();
     try {
-      const client = new SyncClient(`http://127.0.0.1:${port}#token=${TOKEN}`, destination);
+      const client = new SyncClient({
+        serverUrl: `http://127.0.0.1:${port}#token=${TOKEN}`,
+        dataPath: destination,
+        report: silentReporter(),
+      });
       const result = await client.sync("auto", false);
       expect(result.method).toBe("zip");
 
@@ -79,7 +84,11 @@ describe("增量同步：CJK 文件名下载", () => {
     const { port, close } = await withServer((req, res) => void handler(req, res));
     const destination = makeDataDir();
     try {
-      const client = new SyncClient(`http://127.0.0.1:${port}#token=${TOKEN}`, destination);
+      const client = new SyncClient({
+        serverUrl: `http://127.0.0.1:${port}#token=${TOKEN}`,
+        dataPath: destination,
+        report: silentReporter(),
+      });
       const result = await client.sync("incremental", false);
       expect(result.downloaded_files).toBe(1);
       expect(fs.readFileSync(path.join(destination, "chats", "对话1.jsonl"), "utf-8")).toBe("你好世界\n");
@@ -117,7 +126,11 @@ describe("过滤规则：与 Windows 端对齐（隐藏文件/目录 + .tmp）",
       const names = (await parseZipCentralDirectory(archivePath, zip.buffer.length)).map((e) => e.name).sort();
       expect(names).toEqual(["keep.txt", "sub/normal.txt"]);
 
-      const client = new SyncClient(`http://127.0.0.1:${port}#token=${TOKEN}`, destination);
+      const client = new SyncClient({
+        serverUrl: `http://127.0.0.1:${port}#token=${TOKEN}`,
+        dataPath: destination,
+        report: silentReporter(),
+      });
       await client.sync("incremental", false);
       expect(fs.readFileSync(path.join(destination, "keep.txt"), "utf-8")).toBe("new-content");
       expect(fs.readFileSync(path.join(destination, "sub", "normal.txt"), "utf-8")).toBe("normal");
@@ -186,7 +199,11 @@ describe("兼容旧版 Windows 桌面端清单（无 sha256 字段）", () => {
     const { port, close } = await withServer(windowsShapedServer({ manifest, files }));
     const destination = makeDataDir();
     try {
-      const client = new SyncClient(`http://127.0.0.1:${port}#token=${TOKEN}`, destination);
+      const client = new SyncClient({
+        serverUrl: `http://127.0.0.1:${port}#token=${TOKEN}`,
+        dataPath: destination,
+        report: silentReporter(),
+      });
       const first = await client.sync("incremental", false);
       expect(first.downloaded_files).toBe(2);
       expect(fs.readFileSync(path.join(destination, "chats", "对话1.jsonl"), "utf-8")).toBe("你好\n");
@@ -204,7 +221,11 @@ describe("兼容旧版 Windows 桌面端清单（无 sha256 字段）", () => {
     const manifest = [{ path: "settings.json", size: 2, mtime: 1_700_000_000 }];
     const { port, close } = await withServer(windowsShapedServer({ manifest, files, sha256: "not-hex" }));
     try {
-      const client = new SyncClient(`http://127.0.0.1:${port}#token=${TOKEN}`, makeDataDir());
+      const client = new SyncClient({
+        serverUrl: `http://127.0.0.1:${port}#token=${TOKEN}`,
+        dataPath: makeDataDir(),
+        report: silentReporter(),
+      });
       await expect(client.sync("incremental", false)).rejects.toThrow("文件清单元数据无效");
     } finally {
       await close();

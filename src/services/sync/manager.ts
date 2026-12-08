@@ -7,8 +7,9 @@
 import * as fs from "node:fs";
 import { stDataDir, syncPidRecordPath } from "../paths.ts";
 import { getConfigStore } from "../configStore.ts";
-import { getLogBus } from "../logBus.ts";
 import { getLocalIp } from "../network.ts";
+import * as savedServers from "../savedServers.ts";
+import { silentReporter, type Reporter } from "../reporter.ts";
 import { SyncServer } from "./server.ts";
 import { SyncClient } from "./client.ts";
 import {
@@ -22,17 +23,9 @@ import {
   syncExecutableMarker,
   writePidRecord,
 } from "./common.ts";
+import type { SyncStatus } from "../../contract/sync.ts";
 
-export interface SyncStatus {
-  running: boolean;
-  configEnabled: boolean;
-  consistent: boolean;
-  port: number;
-  host: string;
-  external: boolean;
-  shareUrl?: string;
-  localShareUrl?: string;
-}
+export type { SyncStatus };
 
 export class SyncManager {
   private server: SyncServer | null = null;
@@ -80,12 +73,12 @@ export class SyncManager {
   }
 
   /** 进程内启动（WEBUI / CLI 后台模式）；绑定成功后才写配置。 */
-  async start(port?: number, host = ALL_INTERFACES): Promise<{ ok: boolean; message: string; shareUrl?: string }> {
+  async start(
+    port: number | undefined,
+    host: string,
+    report: Reporter,
+  ): Promise<{ ok: boolean; message: string; shareUrl?: string }> {
     const store = getConfigStore();
-    const say = (line: string) => {
-      process.stdout.write(line + "\n");
-      getLogBus().push("sync", line);
-    };
     try {
       if (this.server && this.server.running) {
         return { ok: true, message: "数据同步服务已在当前进程中运行" };
@@ -113,8 +106,8 @@ export class SyncManager {
       store.save();
 
       const shareUrl = await this.shareUrl(undefined, selectedPort);
-      say(`数据同步服务已启动 (${host}:${selectedPort})`);
-      say(`分享地址: ${shareUrl}`);
+      report(`数据同步服务已启动 (${host}:${selectedPort})`);
+      report(`分享地址: ${shareUrl}`);
       return { ok: true, message: "数据同步服务已启动", shareUrl };
     } catch (error) {
       if (this.server) await this.server.stop();
@@ -126,9 +119,9 @@ export class SyncManager {
   }
 
   /** 阻塞式独立进程模式（`st sync start`）：写 PID 记录，SIGTERM 干净退出。 */
-  async startBlocking(port?: number, host = ALL_INTERFACES): Promise<void> {
+  async startBlocking(port: number | undefined, host: string, report: Reporter): Promise<void> {
     const store = getConfigStore();
-    const result = await this.start(port, host);
+    const result = await this.start(port, host, report);
     if (!result.ok) {
       process.stderr.write(`${result.message}\n`);
       process.exitCode = 1;
@@ -199,26 +192,28 @@ export class SyncManager {
   /** 从远端同步到本地数据目录。 */
   async syncFrom(
     serverUrl: string,
-    method: "auto" | "zip" | "incremental" = "auto",
-    backup = true,
-    allowEmptyRemote = false,
+    method: "auto" | "zip" | "incremental",
+    backup: boolean,
+    allowEmptyRemote: boolean,
+    report: Reporter,
   ): Promise<{ ok: boolean; message: string }> {
-    const say = (line: string) => {
-      process.stdout.write(line + "\n");
-      getLogBus().push("sync", line);
-    };
     try {
       if (!serverUrl.startsWith("http://") && !serverUrl.startsWith("https://")) {
         serverUrl = `http://${serverUrl}`;
       }
-      const client = new SyncClient(serverUrl, stDataDir());
+      const client = new SyncClient({ serverUrl, dataPath: stDataDir(), report });
       await client.health();
       const info = await client.getServerInfo();
       if (info) {
         const serverInfo = info.server_info as { file_count?: number; total_size?: number };
-        say(`服务器信息: 文件数量 ${serverInfo.file_count ?? 0}，总大小 ${formatSize(serverInfo.total_size ?? 0)}`);
+        report(`服务器信息: 文件数量 ${serverInfo.file_count ?? 0}，总大小 ${formatSize(serverInfo.total_size ?? 0)}`);
       }
       const result = await client.sync(method, backup, allowEmptyRemote);
+      try {
+        savedServers.addSavedServer(getConfigStore(), serverUrl);
+      } catch (error) {
+        report(`同步完成，但保存服务器地址失败: ${String(error)}`);
+      }
       return { ok: true, message: `数据同步完成 (${result.method})` };
     } catch (error) {
       return { ok: false, message: `数据同步失败: ${String(error)}` };
@@ -228,7 +223,7 @@ export class SyncManager {
   /** 测试已保存的分享地址连通性。 */
   async testConnection(serverUrl: string): Promise<{ ok: boolean; message: string }> {
     try {
-      const client = new SyncClient(serverUrl);
+      const client = new SyncClient({ serverUrl, report: silentReporter() });
       await client.health();
       await client.info();
       return { ok: true, message: "连接成功" };
@@ -238,46 +233,24 @@ export class SyncManager {
   }
 
   savedServers(): { urls: string[]; redacted: string[] } {
-    const store = getConfigStore();
-    const urls = store.get<string[]>("sync.saved_servers", []);
-    return { urls: [...urls], redacted: urls.map(redactShareUrl) };
+    const urls = savedServers.readSavedServers(getConfigStore());
+    return { urls, redacted: urls.map(redactShareUrl) };
   }
 
   addSavedServer(serverUrl: string): void {
-    const store = getConfigStore();
-    const urls = store.get<string[]>("sync.saved_servers", []);
-    if (!urls.includes(serverUrl)) {
-      urls.push(serverUrl);
-      store.set("sync.saved_servers", urls);
-      store.save();
-    }
+    savedServers.addSavedServer(getConfigStore(), serverUrl);
   }
 
   removeSavedServer(serverUrl: string): boolean {
-    const store = getConfigStore();
-    const urls = store.get<string[]>("sync.saved_servers", []);
-    const index = urls.indexOf(serverUrl);
-    if (index < 0) return false;
-    urls.splice(index, 1);
-    store.set("sync.saved_servers", urls);
-    store.save();
-    return true;
+    return savedServers.removeSavedServer(getConfigStore(), serverUrl);
   }
 
   removeSavedServerAt(index: number): boolean {
-    const store = getConfigStore();
-    const urls = store.get<string[]>("sync.saved_servers", []);
-    if (index < 0 || index >= urls.length) return false;
-    urls.splice(index, 1);
-    store.set("sync.saved_servers", urls);
-    store.save();
-    return true;
+    return savedServers.removeSavedServerAt(getConfigStore(), index);
   }
 
   clearSavedServers(): void {
-    const store = getConfigStore();
-    store.set("sync.saved_servers", []);
-    store.save();
+    savedServers.clearSavedServers(getConfigStore());
   }
 }
 

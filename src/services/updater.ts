@@ -2,18 +2,14 @@
  * 启动器自更新检查 — raw version 文件版本比对。
  * ← src/update_checker.py。远端解析同时兼容旧版 version.py 与新版 version.ts。
  */
-import { activeMirrorHost, applyMirrorPrefix, normalizeMirrorValue } from "./mirrors.ts";
+import { applyMirrorPrefix, normalizeMirrorValue } from "./mirrors/registry.ts";
+import { activeMirrorHost } from "./mirrors/state.ts";
 import { compareVersions } from "./gitOps.ts";
 import { LAUNCHER_VERSION } from "../version.ts";
+import type { UpdateInfo } from "../contract/update.ts";
 
-export interface UpdateCheckResult {
-  has_error: boolean;
-  error_message: string | null;
-  current_version: string;
-  latest_version: string | null;
-  has_update: boolean;
-  is_dev_version: boolean;
-}
+export type { UpdateInfo };
+export type UpdateCheckResult = UpdateInfo;
 
 export function isDevVersion(version: string): boolean {
   const lower = version.toLowerCase();

@@ -1,7 +1,7 @@
 /** 全局 store（模块级单例）：状态轮询 / SSE 日志流 / EULA 门 / 通知队列 / 视图切换。 */
 import { reactive } from "vue";
 import { api, errorMessage, getToken, post } from "./api";
-import type { AgreementInfo, LogLine, NotificationItem, NotifyKind, StatusPayload, ViewKey } from "../types";
+import type { AgreementInfo, LogLine, NotificationItem, NotifyKind, StatusPayload, TaskRecord, ViewKey } from "../types";
 
 /** 单例 snackbar 队列（D5：不堆叠，关闭动画 300ms 走完再弹下一条）。 */
 let notifId = 0;
@@ -15,6 +15,7 @@ export const store = reactive({
   agreement: null as AgreementInfo | null,
   logs: [] as LogLine[],
   busy: [] as string[],
+  tasks: {} as Record<string, TaskRecord>,
   sseConnected: false,
   notifications: [] as NotificationItem[],
   activeNotification: null as NotificationItem | null,
@@ -101,6 +102,10 @@ function connectEvents(): void {
   source.addEventListener("busy", (event) => {
     const data = JSON.parse((event as MessageEvent).data) as { busy?: string[] };
     store.busy = data.busy ?? [];
+  });
+  source.addEventListener("task", (event) => {
+    const task = JSON.parse((event as MessageEvent).data) as TaskRecord;
+    store.tasks[task.taskId] = task;
   });
   source.onerror = () => {
     store.sseConnected = false;

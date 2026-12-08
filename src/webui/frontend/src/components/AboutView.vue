@@ -10,6 +10,7 @@ import {
 import { errorMessage, post } from "../composables/api";
 import { notify, refresh, store } from "../composables/launcher";
 import { runLauncherUpdate } from "../composables/launcherUpdate";
+import type { UpdateInfo } from "../types";
 import PageHeader from "./PageHeader.vue";
 import logoUrl from "../assets/logo.png";
 
@@ -33,9 +34,7 @@ async function checkUpdate(): Promise<void> {
   if (checking.value) return;
   checking.value = true;
   try {
-    const result = await post<{ has_error?: boolean; error_message?: string | null; has_update?: boolean; latest_version?: string | null }>(
-      "/api/launcher/check-update",
-    );
+    const result = await post<UpdateInfo>("/api/launcher/check-update");
     if (result.has_error) {
       notify(result.error_message ?? "检查更新失败", "error");
       return;

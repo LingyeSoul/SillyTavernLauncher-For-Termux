@@ -11,9 +11,10 @@ import {
   mdiArrowUpCircleOutline,
 } from "@mdi/js";
 import { confirmDialog } from "../composables/confirm";
-import { post } from "../composables/api";
+import { errorMessage, post } from "../composables/api";
 import { notify, refresh, store } from "../composables/launcher";
 import { runAction } from "../composables/actions";
+import { postTask } from "../composables/task";
 import { followOnUpdate } from "../composables/smartScroll";
 import { launcherUpdating, runLauncherUpdate, updateBanner } from "../composables/launcherUpdate";
 import MetricTile from "./MetricTile.vue";
@@ -82,13 +83,31 @@ async function install(): Promise<void> {
     confirmText: "开始安装",
   });
   if (!ok) return;
-  await runAction(() => post("/api/st/install", { confirm18: true }), {
-    success: "安装已开始，请在日志页查看进度",
-  });
+  try {
+    const record = await postTask("/api/st/install", { confirm18: true }, 30 * 60 * 1000);
+    if (record === null) {
+      notify("安装仍在进行，请在日志页查看进度", "warning");
+    } else {
+      notify(record.message, record.ok ? "success" : "error");
+    }
+  } catch (error) {
+    notify(errorMessage(error), "error");
+  }
+  afterAction();
 }
 
 async function updateSt(): Promise<void> {
-  await runAction(() => post("/api/st/update"), { success: "更新已开始，请在日志页查看进度" });
+  try {
+    const record = await postTask("/api/st/update", undefined, 30 * 60 * 1000);
+    if (record === null) {
+      notify("更新仍在进行，请在日志页查看进度", "warning");
+    } else {
+      notify(record.message, record.ok ? "success" : "error");
+    }
+  } catch (error) {
+    notify(errorMessage(error), "error");
+  }
+  afterAction();
 }
 </script>
 

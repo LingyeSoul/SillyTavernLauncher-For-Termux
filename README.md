@@ -86,15 +86,24 @@ npm run webui        # 运行 WebUI
 src/
 ├── cli.ts / webui.ts        # 入口
 ├── version.ts               # 版本号（自更新比对源）
+├── app/operations.ts        # CLI/WEBUI 共用的用例编排层
+├── contract/                # 领域 DTO（services 与 wire 层共享）
+├── shared/outcome.ts        # Outcome 结果信封
 ├── services/                # 业务服务层（禁止依赖 UI）
 │   ├── runtime.ts           # 子进程适配层（所有 spawn 的唯一出口）
-│   ├── configStore.ts       # config.json 原子读写（0600）
+│   ├── reporter.ts          # 进度输出接缝（CLI / LogBus）
+│   ├── configStore.ts / configSchema.ts
 │   ├── stLifecycle.ts       # 安装/启动/停止/更新/修复 + ST 进程管理
 │   ├── gitOps.ts / versionManager.ts / migrator.ts
-│   ├── mirrors.ts / network.ts / agreement.ts / stConfig.ts / browser.ts
-│   ├── updater.ts           # 启动器自更新
-│   └── sync/                # common / zip(自实现安全ZIP) / server / client / manager
+│   ├── mirrorService.ts     # 镜像服务门面
+│   ├── mirrors/             # 注册表 / 状态 / 探针 / 选优 / gitconfig 效果
+│   ├── stConfig/            # ST config.yaml 只读解析 / 纯编辑 / 原子保存
+│   ├── agreement.ts / network.ts / browser.ts / updater.ts
+│   └── sync/                # common / manifest / plan / zip / server / client / manager
 └── webui/                   # WEBUI：node:http REST + SSE + 静态前端
+    ├── contract.ts          # wire 契约（TaskKind / TaskRecord 等）
+    ├── taskRunner.ts        # 后台任务记录 / SSE / 等待器
+    └── frontend/
 ```
 
 ## 许可证

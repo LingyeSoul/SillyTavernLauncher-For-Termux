@@ -5,12 +5,13 @@ import { computed, ref } from "vue";
 defineProps<{ embedded?: boolean }>();
 import { mdiContentCopy, mdiKeyOutline, mdiPlay, mdiStop, mdiServerRemove, mdiSync } from "@mdi/js";
 import { confirmDialog } from "../composables/confirm";
-import { api, post } from "../composables/api";
+import { api, errorMessage, post } from "../composables/api";
 import { notify } from "../composables/launcher";
 import { runAction } from "../composables/actions";
+import { postTask } from "../composables/task";
 import { usePolling } from "../composables/polling";
 import { followOnUpdate } from "../composables/smartScroll";
-import type { SyncStatusResponse } from "../types";
+import type { SavedServersResponse, SyncStatusResponse } from "../types";
 import EmptyState from "./EmptyState.vue";
 import PageHeader from "./PageHeader.vue";
 import SectionCard from "./SectionCard.vue";
@@ -88,17 +89,24 @@ async function syncFrom(): Promise<void> {
     notify("请输入分享地址", "error");
     return;
   }
-  await runAction(() =>
-    post("/api/sync/from", {
-      serverUrl,
-      method: fromMethod.value,
-      backup: fromBackup.value,
-    }),
-  { success: "同步已开始，请在日志页查看进度" });
+  try {
+    const record = await postTask(
+      "/api/sync/from",
+      { serverUrl, method: fromMethod.value, backup: fromBackup.value },
+      60 * 60 * 1000,
+    );
+    if (record === null) {
+      notify("同步仍在进行，请在日志页查看进度", "warning");
+      return;
+    }
+    notify(record.message, record.ok ? "success" : "error");
+  } catch (error) {
+    notify(errorMessage(error), "error");
+  }
 }
 
 async function removeSaved(index: number): Promise<void> {
-  const data = await runAction(() => post<SyncStatusResponse>("/api/sync/servers", { action: "remove", index }));
+  const data = await runAction(() => post<SavedServersResponse>("/api/sync/servers", { action: "remove", index }));
   if (data) savedServers.value = data.saved_servers ?? [];
 }
 

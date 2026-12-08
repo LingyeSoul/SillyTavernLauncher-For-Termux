@@ -4,6 +4,7 @@
  * ← main_cli.py run_command_with_output / 各处 subprocess.run。
  */
 import { spawn } from "node:child_process";
+import type { Reporter } from "./reporter.ts";
 
 export interface RunResult {
   ok: boolean;
@@ -72,18 +73,15 @@ export function run(
   });
 }
 
-/** 运行命令并实时回显到控制台（run_command_with_output 的对应物）。 */
+/** 运行命令并实时把每条输出交给 reporter（run_command_with_output 的对应物）。 */
 export async function runWithEcho(
   cmd: string[],
-  opts: { cwd?: string; timeoutMs?: number; onLine?: (line: string) => void } = {},
+  opts: { cwd?: string; timeoutMs?: number; report: Reporter },
 ): Promise<boolean> {
-  const echo = (line: string) => {
-    process.stdout.write(line + "\n");
-    opts.onLine?.(line);
-  };
-  process.stdout.write(`执行命令: ${cmd.join(" ")}\n`);
-  if (opts.cwd) process.stdout.write(`工作目录: ${opts.cwd}\n`);
-  const result = await run(cmd, { ...opts, onLine: echo });
+  const { report } = opts;
+  report(`执行命令: ${cmd.join(" ")}`);
+  if (opts.cwd) report(`工作目录: ${opts.cwd}`);
+  const result = await run(cmd, { cwd: opts.cwd, timeoutMs: opts.timeoutMs, onLine: report });
   return result.ok;
 }
 

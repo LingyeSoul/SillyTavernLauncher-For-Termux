@@ -6,6 +6,7 @@
  */
 import * as fs from "node:fs";
 import { agreementCachePath, agreementFilePath } from "./paths.ts";
+import type { Reporter } from "./reporter.ts";
 
 export const AGREEMENT_URL = "https://sillytavern.lingyesoul.top/agreement";
 export const LOCAL_EULA_VERSION = "2025年1月17日";
@@ -121,7 +122,7 @@ export function readLocalAgreement(): string {
 }
 
 /** 在线获取协议，失败回退缓存；两者都失败抛错。 */
-export async function getAgreement(cachePath = agreementCachePath()): Promise<AgreementData> {
+export async function getAgreement(cachePath: string, persistCache: boolean): Promise<AgreementData> {
   if (process.env.STL_NO_NETWORK === "1") {
     const cached = loadCache(cachePath);
     if (cached) return { date: cached.date, content: cached.content, fromCache: true };
@@ -137,7 +138,7 @@ export async function getAgreement(cachePath = agreementCachePath()): Promise<Ag
       const date = parseDateText(html);
       const content = extractContent(html);
       if (date && content) {
-        saveCache(cachePath, date, content);
+        if (persistCache) saveCache(cachePath, date, content);
         return { date, content, fromCache: false };
       }
     }
@@ -151,18 +152,23 @@ export async function getAgreement(cachePath = agreementCachePath()): Promise<Ag
 }
 
 /** EULA 门控：需要展示则返回协议内容，已同意且版本一致则返回 null。 */
-export async function checkAgreementState(accepted: boolean, acceptedVersion: string): Promise<{
+export async function checkAgreementState(
+  accepted: boolean,
+  acceptedVersion: string,
+  report: Reporter,
+  options: { persistCache: boolean },
+): Promise<{
   required: boolean;
   date: string;
   content: string;
   source: "online" | "local";
 } | null> {
   try {
-    const agreement = await getAgreement();
+    const agreement = await getAgreement(agreementCachePath(), options.persistCache);
     if (accepted && acceptedVersion === agreement.date) return null;
     return { required: true, date: agreement.date, content: agreement.content, source: "online" };
   } catch {
-    process.stdout.write("提示: 无法在线获取协议，使用本地协议文件\n");
+    report("提示: 无法在线获取协议，使用本地协议文件");
     if (accepted && acceptedVersion === LOCAL_EULA_VERSION) return null;
     return { required: true, date: LOCAL_EULA_VERSION, content: readLocalAgreement(), source: "local" };
   }

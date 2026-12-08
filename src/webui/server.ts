@@ -10,6 +10,7 @@
  */
 import * as fs from "node:fs";
 import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { createServer } from "node:http";
 import { extname, normalize, resolve, sep } from "node:path";
@@ -19,43 +20,49 @@ import { getConfigStore, generateToken } from "../services/configStore.ts";
 import { getLogBus } from "../services/logBus.ts";
 import { logError } from "../services/errorLog.ts";
 import { checkAgreementState } from "../services/agreement.ts";
+import { recordAcceptance, recordFirstStart } from "../services/consent.ts";
+import { logBusReporter } from "../services/reporter.ts";
 import { getLocalIp } from "../services/network.ts";
+import type { Outcome } from "../shared/outcome.ts";
+import { readMirrorSummary, type MirrorSummary } from "../services/mirrorService.ts";
 import {
-  MIRROR_SOURCES,
-  activeMirrorHost,
-  applyGitMirrorConfig,
-  autoSelectMirror,
-  createMirrorPingProbe,
-  mirrorDisplayName,
-  readMirrorState,
-  setMirrorChoice,
-  speedTestMirrors,
-  validateMirrorInput,
-  writeMirrorState,
-} from "../services/mirrors.ts";
+  applyStConfigOperation,
+  createMirrorOperations,
+  installSt,
+  isMigrateMode,
+  migrateSt,
+  readStConfigOperation,
+  repairSt,
+  switchStVersion,
+  updateLauncher,
+  updateSt,
+} from "../app/operations.ts";
 import {
   checkSystemEnv,
-  fixNodeModules,
   getStProcessManager,
-  installSillytavern,
   isStInstalled,
-  updateSillytavern,
 } from "../services/stLifecycle.ts";
-import { StConfig } from "../services/stConfig.ts";
+import { migrateLegacyWhitelist, type StConfigAction } from "../services/stConfig.ts";
 import { checkForUpdates } from "../services/updater.ts";
-import { getBaseDir } from "../services/paths.ts";
-import { getVersionInfo, listVersions, switchVersion, updateRemoteTags } from "../services/versionManager.ts";
+import { getBaseDir, stDir } from "../services/paths.ts";
+import { getVersionInfo, listVersions, updateRemoteTags } from "../services/versionManager.ts";
 import { getSyncManager } from "../services/sync/manager.ts";
-import { scanForInstallations, migrateInstallation, type MigrateMode } from "../services/migrator.ts";
+import { scanForInstallations } from "../services/migrator.ts";
+import type {
+  AgreementInfo,
+  ApiSuccess,
+  MigrationInstallation,
+  MirrorsResponse,
+  SavedServersResponse,
+  StatusPayload,
+  SyncStatusResponse,
+  TaskKind,
+  UpdateInfo,
+  VersionsResponse,
+} from "./contract.ts";
+import { createTaskRunner, type TaskRunResult, type TaskRunner } from "./taskRunner.ts";
 
 const PUBLIC_DIR = resolve(fileURLToPath(import.meta.url), "..", "public");
-
-type TaskKind = "install" | "stUpdate" | "launcherUpdate" | "syncFrom" | "repair" | "mirror";
-const tasks = new Set<TaskKind>();
-
-export function busyTasks(): TaskKind[] {
-  return [...tasks];
-}
 
 /** 进程自重启：分离新进程接替 WEBUI。execArgv 必须保留（Node 22 跑 .ts 依赖 --experimental-strip-types）。 */
 function respawn(delayMs: number): void {
@@ -70,7 +77,7 @@ interface JsonBody {
   [key: string]: unknown;
 }
 
-function send(res: ServerResponse, status: number, payload: unknown): void {
+function send<T>(res: ServerResponse, status: number, payload: T): void {
   const body = JSON.stringify(payload);
   res.writeHead(status, {
     "Content-Type": "application/json; charset=utf-8",
@@ -129,14 +136,16 @@ function serveStatic(res: ServerResponse, pathname: string): boolean {
 }
 
 /** EULA 状态（60 秒内存缓存，避免每次轮询都打远端）。 */
-let agreementCache: { at: number; required: boolean; date: string; content: string; source: string } | null = null;
+let agreementCache: { at: number; required: boolean; date: string; content: string; source: "online" | "local" | "" } | null = null;
 
-async function agreementState() {
+async function agreementState(): Promise<AgreementInfo> {
   if (agreementCache && Date.now() - agreementCache.at < 60_000) return agreementCache;
   const store = getConfigStore();
   const state = await checkAgreementState(
     store.get<boolean>("agreement_accepted", false),
     store.get<string>("agreement_version", ""),
+    logBusReporter("task"),
+    { persistCache: false },
   );
   agreementCache = state
     ? { at: Date.now(), required: true, date: state.date, content: state.content, source: state.source }
@@ -148,39 +157,54 @@ export function resetAgreementCache(): void {
   agreementCache = null;
 }
 
-/** 更新检查结果（5 分钟缓存，避免轮询打远端）。 */
-let updateCheckCache: { at: number; result: unknown } | null = null;
+/** Log each distinct SillyTavern config warning once; /api/status is polled frequently. */
+let lastStConfigWarning = "";
 
-async function cachedUpdateCheck(): Promise<unknown> {
+function logStConfigWarningsOnce(warnings: string[]): void {
+  const distinct = [...new Set(warnings)];
+  if (distinct.length === 0) return;
+  const signature = distinct.join("\n");
+  if (signature === lastStConfigWarning) return;
+  const bus = getLogBus();
+  for (const warning of distinct) bus.push("task", warning);
+  lastStConfigWarning = signature;
+}
+
+/** 更新检查结果（5 分钟缓存，避免轮询打远端）。 */
+let updateCheckCache: { at: number; result: UpdateInfo | null } | null = null;
+
+async function cachedUpdateCheck(): Promise<UpdateInfo | null> {
   if (updateCheckCache && Date.now() - updateCheckCache.at < 300_000) return updateCheckCache.result;
-  const store = getConfigStore();
-  const result = await checkForUpdates(activeMirrorHost(store)).catch(() => null);
+  const summary = readMirrorSummary(getConfigStore());
+  const result = await checkForUpdates(summary.activeHost).catch(() => null);
   updateCheckCache = { at: Date.now(), result };
   return result;
 }
 
-async function fullStatus() {
+async function fullStatus(runner: TaskRunner): Promise<ApiSuccess<StatusPayload>> {
   const store = getConfigStore();
   const st = getStProcessManager();
   const agreement = await agreementState();
   const env = checkSystemEnv();
   const versionInfo = isStInstalled() ? await getVersionInfo() : null;
-  const stConfig = isStInstalled() ? new StConfig().state : null;
-  const mirrorState = readMirrorState(store);
+  const stConfig = isStInstalled() ? readStConfigOperation(stDir()) : null;
+  if (stConfig !== null) logStConfigWarningsOnce(stConfig.warnings);
+  const mirror = readMirrorSummary(store);
   return {
+    success: true,
     launcher_version: LAUNCHER_VERSION,
     installed: isStInstalled(),
     running: st.state(),
     st: versionInfo,
-    st_config: stConfig,
+    st_config: stConfig?.state ?? null,
     env,
     local_ip: await getLocalIp(),
     startup: store.get<string>("startup", "menu"),
-    mirror: activeMirrorHost(store),
-    mirror_display: mirrorDisplayName(activeMirrorHost(store)),
-    mirror_enabled: mirrorState.enabled,
-    mirror_auto: mirrorState.auto,
-    busy: busyTasks(),
+    mirror: mirror.activeHost,
+    mirror_display: mirror.display,
+    mirror_enabled: mirror.enabled,
+    mirror_auto: mirror.auto,
+    busy: runner.busy(),
     agreement_required: agreement.required,
     update: await cachedUpdateCheck(),
   };
@@ -212,6 +236,8 @@ export function createWebuiHandler(options: WebuiOptions = {}) {
     return url.searchParams.get("token") === token;
   }
 
+  const runner = createTaskRunner({ now: () => new Date(), idFactory: () => randomUUID() });
+
   return async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const url = new URL(req.url ?? "/", "http://webui.local");
     const pathname = url.pathname;
@@ -235,17 +261,21 @@ export function createWebuiHandler(options: WebuiOptions = {}) {
         const unsubscribe = bus.subscribe((line) => {
           res.write(`event: log\ndata: ${JSON.stringify(line)}\n\n`);
         });
+        const unsubscribeTasks = runner.subscribe((task) => {
+          res.write(`event: task\ndata: ${JSON.stringify(task)}\n\n`);
+        });
         const lastSeq = Number(url.searchParams.get("since") ?? 0);
         for (const line of bus.since(lastSeq)) {
           res.write(`event: log\ndata: ${JSON.stringify(line)}\n\n`);
         }
         const statusTimer = setInterval(() => {
-          res.write(`event: busy\ndata: ${JSON.stringify({ busy: busyTasks() })}\n\n`);
+          res.write(`event: busy\ndata: ${JSON.stringify({ busy: runner.busy() })}\n\n`);
           res.write(": ping\n\n");
         }, 10_000);
         req.on("close", () => {
           clearInterval(statusTimer);
           unsubscribe();
+          unsubscribeTasks();
         });
         return;
       }
@@ -268,7 +298,7 @@ export function createWebuiHandler(options: WebuiOptions = {}) {
         return;
       }
       if (req.method === "GET" && pathname === "/api/agreement") {
-        send(res, 200, {
+        send<ApiSuccess<AgreementInfo>>(res, 200, {
           success: true,
           required: agreement.required,
           date: agreement.date,
@@ -283,13 +313,12 @@ export function createWebuiHandler(options: WebuiOptions = {}) {
           send(res, 400, { success: false, error: "需要 accepted=true" });
           return;
         }
-        const saved = agreement.required ? agreement.date : store.get<string>("agreement_version", "");
-        store.set("agreement_accepted", true);
-        store.set("agreement_version", saved);
-        const history = store.get<unknown[]>("agreement_history", []);
-        history.push({ action: "agreement_accepted", timestamp: new Date().toISOString(), version: saved, source: agreement.source });
-        store.set("agreement_history", history);
-        store.save();
+        if (!agreement.required) {
+          send(res, 200, { success: true, already_accepted: true });
+          return;
+        }
+        const acceptedVersion = agreement.date || store.get<string>("agreement_version", "");
+        recordAcceptance(store, { version: acceptedVersion, source: agreement.source === "local" ? "local" : "online" });
         resetAgreementCache();
         send(res, 200, { success: true });
         return;
@@ -300,9 +329,21 @@ export function createWebuiHandler(options: WebuiOptions = {}) {
         return;
       }
 
+      // ---- Task lookup ----
+      if (req.method === "GET" && pathname.startsWith("/api/tasks/")) {
+        const taskId = pathname.slice("/api/tasks/".length);
+        const task = runner.get(taskId);
+        if (task === null) {
+          send(res, 404, { success: false, error: "任务不存在" });
+          return;
+        }
+        send(res, 200, { success: true, task });
+        return;
+      }
+
       // ---- 只读数据 ----
       if (req.method === "GET" && pathname === "/api/status") {
-        send(res, 200, { success: true, ...(await fullStatus()) });
+        send(res, 200, await fullStatus(runner));
         return;
       }
       if (req.method === "GET" && pathname === "/api/logs") {
@@ -311,49 +352,49 @@ export function createWebuiHandler(options: WebuiOptions = {}) {
         return;
       }
       if (req.method === "GET" && pathname === "/api/config") {
-        const snapshot = store.snapshot();
-        delete (snapshot.sync as unknown as Record<string, unknown>).token;
-        send(res, 200, { success: true, config: snapshot });
+        send(res, 200, { success: true, config: store.publicSnapshot() });
         return;
       }
       if (req.method === "GET" && pathname === "/api/mirrors") {
-        const state = readMirrorState(store);
-        const active = activeMirrorHost(store);
-        send(res, 200, {
+        const summary = readMirrorSummary(store);
+        send<ApiSuccess<MirrorsResponse>>(res, 200, {
           success: true,
           official: "github",
-          current: active,
-          display: mirrorDisplayName(active),
-          enabled: state.enabled,
-          auto: state.auto,
+          current: summary.activeHost,
+          display: summary.display,
+          enabled: summary.enabled,
+          auto: summary.auto,
           speedtest: {
-            tested_at: state.speedtest.tested_at,
-            ok: Object.keys(state.speedtest.results).length,
-            failed: state.speedtest.failed.length,
+            tested_at: summary.testedAt,
+            ok: summary.ok,
+            failed: summary.failed,
           },
-          mirrors: MIRROR_SOURCES.map((source) => ({
-            host: source.host,
-            tier: source.tier,
-            reported_ms: source.reportedMs ?? null,
-            latency_ms: state.speedtest.results[source.host] ?? null,
-            failed: state.speedtest.failed.includes(source.host),
+          mirrors: summary.mirrors.map((mirror) => ({
+            host: mirror.host,
+            tier: mirror.tier,
+            reported_ms: mirror.reportedMs,
+            latency_ms: mirror.latencyMs,
+            failed: mirror.failed,
           })),
         });
         return;
       }
       if (req.method === "GET" && pathname === "/api/versions") {
         const [current, versions] = await Promise.all([getVersionInfo(), listVersions(30)]);
-        send(res, 200, { success: true, current, versions: versions.versions, latest: versions.latest, items: versions.items });
+        send<ApiSuccess<VersionsResponse>>(res, 200, { success: true, current, versions: versions.versions, latest: versions.latest, items: versions.items });
         return;
       }
       if (req.method === "GET" && pathname === "/api/migrate/scan") {
-        send(res, 200, { success: true, installations: await scanForInstallations() });
+        send<ApiSuccess<{ installations: MigrationInstallation[] }>>(res, 200, {
+          success: true,
+          installations: await scanForInstallations(),
+        });
         return;
       }
       if (req.method === "GET" && pathname === "/api/sync/status") {
         const manager = getSyncManager();
         const saved = manager.savedServers();
-        send(res, 200, { success: true, status: await manager.status(), saved_servers: saved.redacted });
+        send<ApiSuccess<SyncStatusResponse>>(res, 200, { success: true, status: await manager.status(), saved_servers: saved.redacted });
         return;
       }
 
@@ -364,22 +405,16 @@ export function createWebuiHandler(options: WebuiOptions = {}) {
 
       // ---- 写操作 ----
       const body = await readJson(req);
-      const withTask = async (kind: TaskKind, work: () => Promise<{ ok: boolean; message: string }>) => {
-        if (tasks.has(kind)) {
+      const startTask = (
+        kind: TaskKind,
+        work: (progress: (line: string) => void) => Promise<TaskRunResult>,
+      ): void => {
+        const started = runner.start(kind, work);
+        if (started === null) {
           send(res, 409, { success: false, error: "任务正在进行中" });
           return;
         }
-        tasks.add(kind);
-        send(res, 202, { success: true, started: true, task: kind });
-        try {
-          const result = await work();
-          getLogBus().push("task", `${kind}: ${result.ok ? "✓" : "✗"} ${result.message}`);
-        } catch (error) {
-          logError(`webui:${kind}`, error);
-          getLogBus().push("task", `${kind}: ✗ ${String(error)}`);
-        } finally {
-          tasks.delete(kind);
-        }
+        send(res, 202, { success: true, started: true, task: kind, taskId: started.taskId });
       };
 
       switch (pathname) {
@@ -388,13 +423,17 @@ export function createWebuiHandler(options: WebuiOptions = {}) {
             send(res, 400, { success: false, error: "需要 confirm18=true（合规确认）" });
             return;
           }
-          await withTask("install", () =>
-            installSillytavern({
-              confirm18: true,
-              reinstall: body.reinstall === true,
-              mirror: typeof body.mirror === "string" ? body.mirror : undefined,
-            }),
-          );
+          startTask("install", async () => {
+            const outcome = await installSt(
+              {
+                confirm18: true,
+                reinstall: body.reinstall === true,
+                mirror: typeof body.mirror === "string" ? body.mirror : undefined,
+              },
+              logBusReporter("task"),
+            );
+            return { ok: outcome.ok, message: outcome.message };
+          });
           return;
         }
         case "/api/st/start": {
@@ -407,13 +446,7 @@ export function createWebuiHandler(options: WebuiOptions = {}) {
             return;
           }
           const store2 = getConfigStore();
-          if (!store2.get<boolean>("has_started_st", false)) {
-            store2.set("has_started_st", true);
-            const history = store2.get<unknown[]>("agreement_history", []);
-            history.push({ action: "first_start_confirmed", timestamp: new Date().toISOString() });
-            store2.set("agreement_history", history);
-            store2.save();
-          }
+          recordFirstStart(store2);
           const result = await getStProcessManager().start();
           send(res, result.ok ? 200 : 500, { success: result.ok, message: result.message });
           return;
@@ -431,11 +464,17 @@ export function createWebuiHandler(options: WebuiOptions = {}) {
           return;
         }
         case "/api/st/update": {
-          await withTask("stUpdate", () => updateSillytavern());
+          startTask("stUpdate", async () => {
+            const outcome = await updateSt(logBusReporter("task"));
+            return { ok: outcome.ok, message: outcome.message };
+          });
           return;
         }
         case "/api/st/repair": {
-          await withTask("repair", () => fixNodeModules());
+          startTask("repair", async () => {
+            const outcome = await repairSt(logBusReporter("task"));
+            return { ok: outcome.ok, message: outcome.message };
+          });
           return;
         }
         case "/api/config/startup": {
@@ -458,93 +497,92 @@ export function createWebuiHandler(options: WebuiOptions = {}) {
             send(res, 400, { success: false, error: "需要 mirror / enabled / auto 之一" });
             return;
           }
-          if (mirror !== "") {
-            const validated = validateMirrorInput(mirror);
-            if (!validated.ok) {
-              send(res, 400, { success: false, error: validated.message });
-              return;
-            }
-            setMirrorChoice(validated.key, store);
+          const ops = createMirrorOperations(logBusReporter("task"), {});
+          let outcome: Outcome<MirrorSummary> | null = null;
+          if (mirror !== "") outcome = await ops.setMirror(mirror);
+          if (outcome !== null && !outcome.ok) {
+            send(res, 400, { success: false, error: outcome.message });
+            return;
           }
-          if (enabled === true) writeMirrorState({ enabled: true, auto: auto ?? true }, store);
-          else if (enabled === false) writeMirrorState({ enabled: false }, store);
-          else if (auto !== undefined) writeMirrorState({ auto }, store);
-          await applyGitMirrorConfig(activeMirrorHost(store));
+          if (enabled === true) {
+            outcome = await ops.enableSmart();
+            if (outcome.ok && auto === false) outcome = await ops.setAuto(false);
+          } else if (enabled === false) {
+            outcome = await ops.disable();
+          } else if (auto !== undefined) {
+            outcome = await ops.setAuto(auto);
+          }
+          if (outcome === null || !outcome.ok) {
+            const message = outcome === null ? "需要 mirror / enabled / auto 之一" : outcome.message;
+            send(res, 400, { success: false, error: message });
+            return;
+          }
+          const summary = outcome.data;
           send(res, 200, {
             success: true,
-            mirror: activeMirrorHost(store),
-            enabled: readMirrorState(store).enabled,
-            auto: readMirrorState(store).auto,
+            mirror: summary.activeHost,
+            enabled: summary.enabled,
+            auto: summary.auto,
           });
           return;
         }
         case "/api/mirrors/speedtest": {
-          await withTask("mirror", async () => {
-            const bus = getLogBus();
-            bus.push("task", `镜像全量测速开始（${MIRROR_SOURCES.length} 站，ping 探测）`);
-            const speedtest = await speedTestMirrors(
-              MIRROR_SOURCES.map((source) => source.host),
-              {
-                probe: createMirrorPingProbe(),
-                onResult: (host, latency) =>
-                  bus.push("task", `测速 ${host}: ${latency === null ? "不可达" : `${latency}ms`}`),
-              },
-            );
-            writeMirrorState({ speedtest }, store);
-            const ok = Object.keys(speedtest.results).length;
-            return { ok: true, message: `测速完成：${ok} 个可用 / ${speedtest.failed.length} 个不可达` };
+          startTask("mirror", async () => {
+            const outcome = await createMirrorOperations(logBusReporter("task"), {}).speedtest();
+            return { ok: outcome.ok, message: outcome.message };
           });
           return;
         }
         case "/api/mirrors/auto-select": {
-          await withTask("mirror", async () => {
-            const bus = getLogBus();
-            writeMirrorState({ enabled: true, auto: true }, store);
-            bus.push("task", "镜像自动测速选优开始");
-            const outcome = await autoSelectMirror({ probe: createMirrorPingProbe() });
-            if (outcome.host) await applyGitMirrorConfig(outcome.host, (line) => bus.push("task", line));
-            return { ok: !outcome.exhausted, message: outcome.message };
+          startTask("mirror", async () => {
+            const outcome = await createMirrorOperations(logBusReporter("task"), {}).autoSelect();
+            return { ok: outcome.ok, message: outcome.message };
           });
           return;
         }
         case "/api/st-config": {
-          const config = new StConfig();
+          const current = readStConfigOperation(stDir()).state;
           const action = String(body.action ?? "");
+          let edit: StConfigAction;
           if (action === "port" && typeof body.port === "number") {
-            if (!(body.port >= 1 && body.port <= 65535)) {
-              send(res, 400, { success: false, error: "端口号必须在 1-65535 范围内" });
-              return;
-            }
-            config.state.port = body.port;
+            edit = { action: "port", port: body.port };
           } else if (action === "listen") {
-            config.state.listen = body.enabled === true;
+            edit = { action: "listen", enabled: body.enabled === true };
           } else if (action === "whitelist") {
-            if (Array.isArray(body.ips)) config.state.whitelistIps = body.ips.map(String);
-            if (body.mode !== undefined) config.state.whitelistMode = Boolean(body.mode);
-            if (body.forwarded !== undefined) config.state.enableForwardedWhitelist = Boolean(body.forwarded);
+            edit = {
+              action: "whitelist",
+              ips: Array.isArray(body.ips) ? body.ips.map(String) : current.whitelistIps,
+              ...(body.mode !== undefined ? { mode: Boolean(body.mode) } : {}),
+              ...(body.forwarded !== undefined ? { forwarded: Boolean(body.forwarded) } : {}),
+            };
           } else if (action === "host_whitelist") {
-            if (Array.isArray(body.hosts)) config.state.hostWhitelistHosts = body.hosts.map(String);
-            if (body.enabled !== undefined) config.state.hostWhitelistEnabled = Boolean(body.enabled);
-            if (body.scan !== undefined) config.state.hostWhitelistScan = Boolean(body.scan);
+            edit = {
+              action: "host_whitelist",
+              hosts: Array.isArray(body.hosts) ? body.hosts.map(String) : current.hostWhitelistHosts,
+              ...(body.enabled !== undefined ? { enabled: Boolean(body.enabled) } : {}),
+              ...(body.scan !== undefined ? { scan: Boolean(body.scan) } : {}),
+            };
           } else if (action === "unified") {
-            config.state.unifiedWhitelist = body.enabled === true;
-            if (body.enabled === true) config.syncWhitelists("ip");
+            edit = { action: "unified", enabled: body.enabled === true };
           } else if (action === "auto_subnet") {
-            await config.createWhitelist();
+            edit = { action: "auto_subnet", localIp: await getLocalIp() };
           } else {
             send(res, 400, { success: false, error: "未知 action" });
             return;
           }
-          if (config.state.unifiedWhitelist && (action === "whitelist" || action === "auto_subnet")) {
-            config.syncWhitelists("ip");
+          const outcome = await applyStConfigOperation(stDir(), edit, logBusReporter("task"));
+          if (!outcome.ok) {
+            send(res, 400, { success: false, error: outcome.message, message: outcome.message });
+            return;
           }
-          const ok = config.save();
-          send(res, ok ? 200 : 500, { success: ok, state: config.state });
+          send(res, 200, { success: true, state: outcome.data, message: outcome.message });
           return;
         }
         case "/api/versions/fetch-tags": {
-          const result = await updateRemoteTags();
-          send(res, result.success ? 200 : 500, { success: result.success, message: result.message });
+          startTask("fetchTags", async () => {
+            const result = await updateRemoteTags(logBusReporter("task"), stDir());
+            return { ok: result.success, message: result.message };
+          });
           return;
         }
         case "/api/versions/switch": {
@@ -554,18 +592,20 @@ export function createWebuiHandler(options: WebuiOptions = {}) {
             send(res, 400, { success: false, error: "需要 commit 或 version" });
             return;
           }
-          const result = await switchVersion(
-            { commit, version },
-            { installDeps: body.installDeps === true, force: body.force === true },
-          );
-          send(res, result.ok ? 200 : 400, { success: result.ok, message: result.message });
+          startTask("versionSwitch", async () => {
+            const outcome = await switchStVersion(
+              { commit, version, installDeps: body.installDeps === true, force: body.force === true },
+              logBusReporter("task"),
+            );
+            return { ok: outcome.ok, message: outcome.message };
+          });
           return;
         }
         case "/api/sync/server/start": {
           const manager = getSyncManager();
           const port = typeof body.port === "number" ? body.port : undefined;
           const host = typeof body.host === "string" ? body.host : "0.0.0.0";
-          const result = await manager.start(port, host);
+          const result = await manager.start(port, host, logBusReporter("sync"));
           send(res, result.ok ? 200 : 400, { success: result.ok, message: result.message, share_url: result.shareUrl });
           return;
         }
@@ -586,7 +626,9 @@ export function createWebuiHandler(options: WebuiOptions = {}) {
             return;
           }
           const method = body.method === "zip" || body.method === "incremental" ? body.method : "auto";
-          await withTask("syncFrom", () => getSyncManager().syncFrom(serverUrl, method, body.backup !== false));
+          startTask("syncFrom", () =>
+            getSyncManager().syncFrom(serverUrl, method, body.backup !== false, false, logBusReporter("sync")),
+          );
           return;
         }
         case "/api/sync/test": {
@@ -607,42 +649,48 @@ export function createWebuiHandler(options: WebuiOptions = {}) {
             send(res, 400, { success: false, error: "未知 action" });
             return;
           }
-          send(res, 200, { success: true, saved_servers: manager.savedServers().redacted });
+          send<SavedServersResponse>(res, 200, { success: true, saved_servers: manager.savedServers().redacted });
           return;
         }
         case "/api/migrate": {
           const sourcePath = typeof body.sourcePath === "string" ? body.sourcePath : "";
-          const mode = (["move", "copy_data", "copy_config", "copy_all"] as const).includes(body.mode as MigrateMode)
-            ? (body.mode as MigrateMode)
-            : null;
-          if (!sourcePath || !mode) {
+          const mode = body.mode;
+          if (!sourcePath || !isMigrateMode(mode)) {
             send(res, 400, { success: false, error: "需要 sourcePath 与 mode" });
             return;
           }
-          const result = await migrateInstallation({ sourcePath, mode, backup: body.backup !== false });
-          send(res, result.ok ? 200 : 400, { success: result.ok, message: result.message });
+          startTask("migrate", async () => {
+            const outcome = await migrateSt(
+              { sourcePath, mode, backup: body.backup !== false },
+              logBusReporter("task"),
+            );
+            return { ok: outcome.ok, message: outcome.message };
+          });
           return;
         }
         case "/api/launcher/update": {
-          await withTask("launcherUpdate", async () => {
-            const { runWithEcho } = await import("../services/runtime.ts");
-            const cwd = getBaseDir();
-            const ok = await runWithEcho(["git", "pull"], { cwd });
-            if (!ok) return { ok: false, message: "git pull 失败" };
-            const install = await runWithEcho(["npm", "install", "--no-audit", "--no-fund"], { cwd });
-            if (!install) return { ok: false, message: "npm install 失败" };
-            const build = await runWithEcho(["npm", "run", "build:webui"], { cwd });
-            if (!build) return { ok: false, message: "WEBUI 前端构建失败" };
-            respawn(800); // 成功后自动重启换新代码；失败路径不重启
+          startTask("launcherUpdate", async () => {
+            const outcome = await updateLauncher({ rebuildFrontend: true }, logBusReporter("task"));
+            if (!outcome.ok) return { ok: false, message: outcome.message };
+            // The delay gives the client time to read the done task before the process restarts.
+            respawn(3000);
             return { ok: true, message: "启动器更新完成，正在重启 WEBUI" };
           });
           return;
         }
         case "/api/launcher/check-update": {
           // 关于页「检查更新」：绕过 5 分钟缓存强制刷新，结果回写缓存供 status 轮询复用
-          const result = await checkForUpdates(activeMirrorHost(store)).catch(() => null);
+          const summary = readMirrorSummary(store);
+          const result = await checkForUpdates(summary.activeHost).catch(() => null);
           updateCheckCache = { at: Date.now(), result };
-          send(res, 200, result ?? { has_error: true, error_message: "检查失败", latest_version: null, has_update: false });
+          send<UpdateInfo>(res, 200, result ?? {
+            has_error: true,
+            error_message: "检查失败",
+            current_version: LAUNCHER_VERSION,
+            latest_version: null,
+            has_update: false,
+            is_dev_version: false,
+          });
           return;
         }
         case "/api/launcher/restart": {
@@ -668,6 +716,10 @@ export async function startWebui(options: WebuiOptions = {}): Promise<{ url: str
   }
   const host = options.host ?? store.get<string>("webui.host", "127.0.0.1");
   const port = options.port ?? store.get<number>("webui.port", 8300);
+  const migration = migrateLegacyWhitelist(stDir());
+  const report = logBusReporter("task");
+  if (migration.error) report(`警告: 迁移旧白名单失败: ${migration.error}`);
+  if (migration.migrated > 0) report(`已从 whitelist.txt 迁移 ${migration.migrated} 个 IP 到 config.yaml`);
   const handler = createWebuiHandler({ host, port });
 
   const server = createServer((req, res) => {

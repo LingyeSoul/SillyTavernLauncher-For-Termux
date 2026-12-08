@@ -3,6 +3,7 @@ import { afterAll, beforeEach, describe, expect, it } from "vitest";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { createWebuiHandler, resetAgreementCache } from "../src/webui/server.ts";
+import type { TaskRecord } from "../src/webui/contract.ts";
 import { get, makeDataDir, cleanupDataDirs, useTempBaseDir, withServer } from "./helpers.ts";
 
 const dirs: string[] = [];
@@ -69,6 +70,15 @@ describe("WEBUI API", () => {
 
       const accept = await post(port, "/api/agreement/accept", { accepted: true });
       expect(accept.status).toBe(200);
+
+      const acceptAgain = await post(port, "/api/agreement/accept", { accepted: true });
+      expect(acceptAgain.status).toBe(200);
+      expect(JSON.parse(acceptAgain.text).already_accepted).toBe(true);
+      const { getConfigStore } = await import("../src/services/configStore.ts");
+      const history = getConfigStore().get<unknown[]>("agreement_history", []);
+      expect(
+        history.filter((entry) => (entry as { action?: string }).action === "agreement_accepted"),
+      ).toHaveLength(1);
 
       const allowed = await post(port, "/api/config/startup", { behavior: "menu" });
       expect(allowed.status).toBe(200);
@@ -152,6 +162,18 @@ describe("WEBUI API", () => {
       expect(manual.status).toBe(200);
       expect(JSON.parse(manual.text)).toMatchObject({ mirror: "gh.llkk.cc", enabled: true, auto: false });
 
+      // Disabling acceleration must keep the remembered host for the next enable.
+      const disabled = await post(port, "/api/config/mirror", { enabled: false });
+      expect(disabled.status).toBe(200);
+      expect(JSON.parse(disabled.text)).toMatchObject({ mirror: "github", enabled: false });
+      const { getConfigStore } = await import("../src/services/configStore.ts");
+      expect(getConfigStore().get<string>("github.mirror")).toBe("gh.llkk.cc");
+
+      // Combined flags keep the old sequential semantics: enable smart, then switch to manual.
+      const combined = await post(port, "/api/config/mirror", { enabled: true, auto: false });
+      expect(combined.status).toBe(200);
+      expect(JSON.parse(combined.text)).toMatchObject({ enabled: true, auto: false });
+
       const legacy = await post(port, "/api/config/mirror", { mirror: "ghproxy" });
       expect(legacy.status).toBe(200);
       expect(JSON.parse(legacy.text).mirror).toBe("gh-proxy.org");
@@ -171,6 +193,97 @@ describe("WEBUI API", () => {
       expect(autoSelect.status).toBe(202);
     } finally {
       delete process.env.GIT_CONFIG_GLOBAL;
+      await close();
+    }
+  });
+
+  it("fetch-tags 任务：离线无 ST 时受理并结束为 ok:false", async () => {
+    const previousNetwork = process.env.STL_NO_NETWORK;
+    process.env.STL_NO_NETWORK = "1";
+    const handler = createWebuiHandler({ host: "127.0.0.1" });
+    const { port, close } = await withServer((req, res) => void handler(req, res));
+    try {
+      await post(port, "/api/agreement/accept", { accepted: true });
+
+      const started = await post(port, "/api/versions/fetch-tags", {});
+      expect(started.status).toBe(202);
+      const payload = JSON.parse(started.text) as { task?: string; taskId?: string };
+      expect(payload.task).toBe("fetchTags");
+      expect(typeof payload.taskId).toBe("string");
+      const taskId = payload.taskId!;
+
+      let task: TaskRecord | null = null;
+      for (let attempt = 0; attempt < 40; attempt += 1) {
+        const response = await get(port, `/api/tasks/${encodeURIComponent(taskId)}`);
+        expect(response.status).toBe(200);
+        const body = JSON.parse(response.text) as { task?: TaskRecord };
+        task = body.task ?? null;
+        if (task?.state === "done") break;
+        await new Promise<void>((resolve) => setTimeout(resolve, 50));
+      }
+      expect(task).toMatchObject({ taskId, kind: "fetchTags", state: "done", ok: false });
+    } finally {
+      if (previousNetwork === undefined) delete process.env.STL_NO_NETWORK;
+      else process.env.STL_NO_NETWORK = previousNetwork;
+      await close();
+    }
+  });
+
+  it("任务接口：测速返回 taskId，可按 id 查询，未知 id 返回 404", async () => {
+    // Isolate global gitconfig writes triggered by mirror operations.
+    const gitConfig = path.join(makeDataDir(), "gitconfig");
+    process.env.GIT_CONFIG_GLOBAL = gitConfig;
+    const handler = createWebuiHandler({ host: "127.0.0.1" });
+    const { port, close } = await withServer((req, res) => void handler(req, res));
+    try {
+      expect((await get(port, "/api/tasks/anything")).status).toBe(403);
+      await post(port, "/api/agreement/accept", { accepted: true });
+
+      const started = await post(port, "/api/mirrors/speedtest", {});
+      expect(started.status).toBe(202);
+      const payload = JSON.parse(started.text) as { task?: string; taskId?: string };
+      expect(payload.task).toBe("mirror");
+      expect(typeof payload.taskId).toBe("string");
+      const taskId = payload.taskId!;
+
+      let task: TaskRecord | null = null;
+      for (let attempt = 0; attempt < 20; attempt += 1) {
+        const response = await get(port, `/api/tasks/${encodeURIComponent(taskId)}`);
+        expect(response.status).toBe(200);
+        const body = JSON.parse(response.text) as { task?: TaskRecord };
+        task = body.task ?? null;
+        if (task?.state === "done") break;
+        await new Promise<void>((resolve) => setTimeout(resolve, 50));
+      }
+      expect(task).toMatchObject({ taskId, kind: "mirror", state: "done" });
+
+      const missing = await get(port, "/api/tasks/definitely-missing");
+      expect(missing.status).toBe(404);
+      expect(JSON.parse(missing.text)).toMatchObject({ success: false, error: "任务不存在" });
+    } finally {
+      delete process.env.GIT_CONFIG_GLOBAL;
+      await close();
+    }
+  });
+
+  it("ST 配置写操作：POST /api/st-config 落盘到 SillyTavern/config.yaml", async () => {
+    const baseDir = dirs[dirs.length - 1];
+    const stDirPath = path.join(baseDir, "SillyTavern");
+    fs.mkdirSync(stDirPath, { recursive: true });
+    const handler = createWebuiHandler({ host: "127.0.0.1" });
+    const { port, close } = await withServer((req, res) => void handler(req, res));
+    try {
+      await post(port, "/api/agreement/accept", { accepted: true });
+
+      const response = await post(port, "/api/st-config", { action: "port", port: 8123 });
+
+      expect(response.status).toBe(200);
+      const payload = JSON.parse(response.text) as { success: boolean; state: { port: number } };
+      expect(payload.success).toBe(true);
+      expect(payload.state.port).toBe(8123);
+      const text = fs.readFileSync(path.join(stDirPath, "config.yaml"), "utf-8");
+      expect(text).toContain("port: 8123");
+    } finally {
       await close();
     }
   });

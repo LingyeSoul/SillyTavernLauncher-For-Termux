@@ -13,10 +13,11 @@ import {
   mdiUpdate,
 } from "@mdi/js";
 import { confirmDialog } from "../composables/confirm";
-import { api, post } from "../composables/api";
+import { api, errorMessage, post } from "../composables/api";
 import { runAction } from "../composables/actions";
+import { postTask } from "../composables/task";
 import { followOnUpdate } from "../composables/smartScroll";
-import { store } from "../composables/launcher";
+import { notify, store } from "../composables/launcher";
 import { launcherUpdating, runLauncherUpdate, updateInfo, updateTarget } from "../composables/launcherUpdate";
 import type { MigrationInstallation, VersionsResponse } from "../types";
 import EmptyState from "./EmptyState.vue";
@@ -80,9 +81,16 @@ async function loadVersions(): Promise<void> {
 }
 
 async function fetchTags(): Promise<void> {
-  await runAction(() => post<{ message?: string }>("/api/versions/fetch-tags"), {
-    success: (r) => r.message ?? "已更新",
-  });
+  try {
+    const record = await postTask("/api/versions/fetch-tags", undefined, 5 * 60 * 1000);
+    if (record === null) {
+      notify("获取版本标签仍在进行，请在日志页查看进度", "warning");
+    } else {
+      notify(record.message, record.ok ? "success" : "error");
+    }
+  } catch (error) {
+    notify(errorMessage(error), "error");
+  }
   await loadVersions();
 }
 
@@ -93,13 +101,21 @@ async function switchVersion(version: string): Promise<void> {
     confirmText: "切换",
   });
   if (!ok) return;
-  await runAction(() =>
-    post<{ message?: string }>("/api/versions/switch", {
-      version,
-      installDeps: true,
-      force: true,
-    }),
-  { success: (r) => r.message ?? "已切换" });
+  notify("版本切换已开始，请在日志页查看进度", "info");
+  try {
+    const record = await postTask(
+      "/api/versions/switch",
+      { version, installDeps: true, force: true },
+      40 * 60 * 1000,
+    );
+    if (record === null) {
+      notify("版本切换仍在进行，请在日志页查看进度", "warning");
+      return;
+    }
+    notify(record.message, record.ok ? "success" : "error");
+  } catch (error) {
+    notify(errorMessage(error), "error");
+  }
 }
 
 async function scanMigrate(): Promise<void> {
@@ -118,13 +134,17 @@ async function migrate(sourcePath: string): Promise<void> {
     confirmText: "迁移",
   });
   if (!ok) return;
-  await runAction(() => post<{ message?: string; success: boolean }>("/api/migrate", {
-    sourcePath,
-    mode: "move",
-  }), {
-    success: (r) => r.message ?? "迁移完成",
-    kind: (r) => (r.success ? "success" : "error"),
-  });
+  notify("迁移已开始，请在日志页查看进度", "info");
+  try {
+    const record = await postTask("/api/migrate", { sourcePath, mode: "move" }, 30 * 60 * 1000);
+    if (record === null) {
+      notify("迁移仍在进行，请在日志页查看进度", "warning");
+      return;
+    }
+    notify(record.message, record.ok ? "success" : "error");
+  } catch (error) {
+    notify(errorMessage(error), "error");
+  }
 }
 
 async function repair(): Promise<void> {
@@ -134,7 +154,16 @@ async function repair(): Promise<void> {
     confirmText: "开始修复",
   });
   if (!ok) return;
-  await runAction(() => post("/api/st/repair"), { success: "修复已开始，请在日志页查看进度" });
+  try {
+    const record = await postTask("/api/st/repair", undefined, 30 * 60 * 1000);
+    if (record === null) {
+      notify("修复仍在进行，请在日志页查看进度", "warning");
+      return;
+    }
+    notify(record.message, record.ok ? "success" : "error");
+  } catch (error) {
+    notify(errorMessage(error), "error");
+  }
 }
 
 async function restartWebui(): Promise<void> {

@@ -10,10 +10,11 @@ import { mkdirSync } from "node:fs";
 import { basename, dirname, isAbsolute, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
+export { ALL_INTERFACES } from "../constants.ts";
+export { redactShareUrl } from "../shareUrl.ts";
+
 export const MAX_SYNC_ZIP_FILES = 20_000;
 export const MAX_SYNC_ZIP_SIZE = 2 * 1024 * 1024 * 1024; // 2 GiB
-// 经过令牌认证的局域网同步需要监听全部网络接口。
-export const ALL_INTERFACES = "0.0.0.0";
 
 export class SyncError extends Error {}
 export class SyncUsageError extends SyncError {}
@@ -23,19 +24,6 @@ export class SyncSecurityError extends SyncError {}
 export function buildShareUrl(host: string, port: number, token: string): string {
   const displayHost = host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
   return `http://${displayHost}:${port}#token=${encodeURIComponent(token)}`;
-}
-
-export function redactShareUrl(shareUrl: string): string {
-  let parsed: URL;
-  try {
-    parsed = new URL(shareUrl);
-  } catch {
-    return "<无效同步地址>";
-  }
-  const query = parsed.search ? "?<hidden>" : "";
-  const fragment = parsed.hash ? `#token=<hidden>` : "";
-  const pathName = parsed.pathname === "/" ? "" : parsed.pathname;
-  return `${parsed.protocol}//${parsed.host}${pathName}${query}${fragment}`;
 }
 
 export function formatSize(sizeBytes: number): string {

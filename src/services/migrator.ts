@@ -7,21 +7,10 @@ import * as fsp from "node:fs/promises";
 import { dirname, join, resolve, sep } from "node:path";
 import { stDir } from "./paths.ts";
 import { run } from "./runtime.ts";
+import type { Reporter } from "./reporter.ts";
+import type { STInstallation } from "../contract/migration.ts";
 
-export interface STInstallation {
-  path: string;
-  version: string;
-  size: number;
-  hasGit: boolean;
-  gitBranch: string;
-  gitCommit: string;
-  hasData: boolean;
-  dataSize: number;
-  hasConfig: boolean;
-  isValid: boolean;
-  installType: string;
-  lastModified: number;
-}
+export type { STInstallation };
 
 export type MigrateMode = "move" | "copy_data" | "copy_config" | "copy_all";
 
@@ -179,15 +168,12 @@ export interface MigrateOptions {
   sourcePath: string;
   mode: MigrateMode;
   backup?: boolean;
-  onLine?: (line: string) => void;
+  report: Reporter;
 }
 
 /** 执行迁移；目标固定为 ./SillyTavern。 */
 export async function migrateInstallation(options: MigrateOptions): Promise<{ ok: boolean; message: string }> {
-  const say = (line: string) => {
-    process.stdout.write(line + "\n");
-    options.onLine?.(line);
-  };
+  const say = options.report;
   const target = stDir();
   const source = validateInstallation(options.sourcePath);
   if (!source.isValid) return { ok: false, message: `无效的 SillyTavern 安装: ${options.sourcePath}` };

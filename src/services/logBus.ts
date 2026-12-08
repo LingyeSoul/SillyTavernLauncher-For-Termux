@@ -3,12 +3,9 @@
  * CLI 场景把行直接打到 stdout；WEBUI 场景接到 SSE。
  * 灵感 ← 参考项目 terminalLogs store 的"引用恒定、版本号自增"性能契约。
  */
-export interface LogLine {
-  seq: number;
-  time: string;
-  source: string; // "st" | "task" | "webui" | ...
-  text: string;
-}
+import type { LogLine } from "../contract/log.ts";
+
+export type { LogLine };
 
 export class LogBus {
   private lines: LogLine[] = [];
